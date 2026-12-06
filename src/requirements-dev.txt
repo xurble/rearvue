@@ -88,7 +88,7 @@ mcp-types==2.3.0
     # via mcp
 mdurl==0.1.2
     # via markdown-it-py
-mysqlclient==2.3.0
+mysqlclient==2.3.2
     # via -r requirements.in
 oauthlib==4.0.1
     # via requests-oauthlib
