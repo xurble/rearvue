@@ -1,0 +1,105 @@
+{% extends "base.html" %}
+
+{% block head %}
+<style>
+    .moderation-filters { margin-bottom: 16px; }
+    .moderation-filters select { display: inline-block; width: auto; margin-right: 8px; }
+    .moderation-item { border-bottom: 1px solid #ddd; padding: 12px 0; }
+    .moderation-item.is-hidden { opacity: 0.6; }
+    .moderation-meta { color: #888; font-size: 90%; margin-bottom: 6px; }
+    .moderation-media img { max-height: 160px; max-width: 100%; margin: 0 6px 6px 0; }
+    .moderation-decision label { margin-right: 16px; font-weight: normal; }
+    .moderation-save { position: sticky; bottom: 0; background: #fff; padding: 10px 0; border-top: 1px solid #ccc; }
+</style>
+{% endblock %}
+
+{% block content %}
+
+    <p class="link"><a href="{% url 'admin_index' %}">&larr; RearVue Admin</a></p>
+    <h2>Moderation</h2>
+
+    <form method="get" class="moderation-filters form-inline">
+        <select name="service" class="form-control" onchange="this.form.submit()">
+            <option value="">All services</option>
+            {% for s in services %}
+                <option value="{{ s.id }}"{% if service and s.id == service.id %} selected{% endif %}>{{ s }}</option>
+            {% endfor %}
+        </select>
+        <select name="status" class="form-control" onchange="this.form.submit()">
+            {% for st in statuses %}
+                <option value="{{ st }}"{% if st == status %} selected{% endif %}>{{ st|capfirst }}</option>
+            {% endfor %}
+        </select>
+        <noscript><button type="submit" class="btn btn-default">Filter</button></noscript>
+    </form>
+
+    <p>{{ page_obj.paginator.count }} post{{ page_obj.paginator.count|pluralize }}{% if page_obj.paginator.num_pages > 1 %}, page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}{% endif %}.</p>
+
+    {% if page_obj.object_list %}
+    <form method="post">
+        {% csrf_token %}
+
+        {% for item in page_obj %}
+            <div class="moderation-item{% if not item.public %} is-hidden{% endif %}" id="item-{{ item.id }}">
+                <h4 class="link"><a href="{% url 'show_item' year=item.date_created.year month=item.date_created.month day=item.date_created.day slug=item.get_slug %}" target="_blank">{{ item.display_title }}</a></h4>
+                <div class="moderation-meta">
+                    {{ item.service.name }} &middot; {{ item.date_created_display }}
+                    {% if item.remote_url %}&middot; <a href="{{ item.remote_url }}" target="_blank" rel="noopener">original</a>{% endif %}
+                    &middot; {% if item.moderated %}moderated{% else %}not moderated{% endif %},
+                    currently {% if item.public %}public{% else %}hidden{% endif %}
+                </div>
+
+                {% if item.caption %}
+                    <div class="body link"><p>{{ item.display_caption }}</p></div>
+                {% endif %}
+
+                <div class="moderation-media">
+                    {% for m in item.rvmedia_set.all %}
+                        {% if m.thumbnail %}
+                            <img src="/{{ m.thumbnail }}" alt="" loading="lazy">
+                        {% elif m.media_type == 1 and m.primary_media %}
+                            <img src="/{{ m.primary_media }}" alt="" loading="lazy">
+                        {% endif %}
+                    {% endfor %}
+                </div>
+
+                {% for l in item.rvlink_set.all %}
+                    <div class="link"><a href="{{ l.url }}" target="_blank" rel="noopener">{{ l.title|default:l.url }}</a></div>
+                {% endfor %}
+
+                <div class="moderation-decision">
+                    <label><input type="radio" name="decision_{{ item.id }}" value="public"{% if item.public %} checked{% endif %}> Public</label>
+                    <label><input type="radio" name="decision_{{ item.id }}" value="hidden"{% if not item.public %} checked{% endif %}> Hidden</label>
+                </div>
+            </div>
+        {% endfor %}
+
+        <div class="moderation-save">
+            <button type="submit" class="btn btn-primary">Save {{ page_obj.object_list|length }} post{{ page_obj.object_list|length|pluralize }}</button>
+            <span class="text-muted">&nbsp;Marks every post on this page as moderated.</span>
+        </div>
+    </form>
+
+    {% if page_obj.paginator.num_pages > 1 %}
+        <ul class="pager">
+            {% if page_obj.has_previous %}
+                <li class="previous"><a href="?{{ filter_query }}{% if filter_query %}&amp;{% endif %}page={{ page_obj.previous_page_number }}">&larr; Newer</a></li>
+            {% endif %}
+            {% if page_obj.has_next %}
+                <li class="next"><a href="?{{ filter_query }}{% if filter_query %}&amp;{% endif %}page={{ page_obj.next_page_number }}">Older &rarr;</a></li>
+            {% endif %}
+        </ul>
+    {% endif %}
+    {% else %}
+        <p>Nothing to moderate.</p>
+    {% endif %}
+
+    <script>
+        document.querySelectorAll('.moderation-decision input').forEach(function (radio) {
+            radio.addEventListener('change', function () {
+                radio.closest('.moderation-item').classList.toggle('is-hidden', radio.value === 'hidden');
+            });
+        });
+    </script>
+
+{% endblock %}

@@ -16,6 +16,7 @@ urlpatterns = [
     path('twitter_connect/<int:iid>/', twitter_connect, name='twitter_connect'),
 
     path('', admin_index, name='admin_index'),
+    path('moderate/', moderate, name='moderate'),
     
     path('fix_item/<int:iid>/', fix_item, name='fix_item'),
     path('contextualize_item/<int:iid>/', contextualize_item, name='contextualize_item'),
