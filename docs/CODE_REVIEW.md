@@ -73,7 +73,7 @@ This report is organized as actionable todo lists: **P0** (address before trusti
 - [x] **Production dependency hygiene.**
   **Where:** `src/requirements.in` includes `django-debug-toolbar`, `PdbBBEditSupport`, `safety`, `bandit` alongside runtime packages.  
   **Work:** Split `requirements-dev.in` / `requirements.txt` vs production pins so production images do not install debug tooling unless intended.
-  **Done:** Runtime and development inputs/locks are separate; the update script compiles both and checks the production lock.
+  **Done:** Runtime and development inputs/locks are separate; the update script compiles both.
 
 - [x] **`fixssl.py` mutates system OpenSSL paths via symlink.**  
   **Where:** `src/fixssl.py` (removed).  

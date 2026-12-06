@@ -3,5 +3,4 @@
 bandit
 django-debug-toolbar
 PdbBBEditSupport
-safety
 wheel
