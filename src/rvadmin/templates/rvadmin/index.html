@@ -3,7 +3,9 @@
 {% block content %}
         
     <div class="col-sm-12">
-    
+
+        <p class="link"><a href="{% url 'moderate' %}">Moderate posts</a></p>
+
         <h2>Services</h2>
         {% if not services.count %}
             <p>None yet</p>

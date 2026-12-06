@@ -1,5 +1,7 @@
 from django.shortcuts import render, get_object_or_404
-from django.http import HttpResponseRedirect
+from django.http import Http404, HttpResponseRedirect
+from django.core.paginator import Paginator
+from django.db import transaction
 from django.contrib.auth.decorators import login_required
 from django.views.decorators.http import require_POST
 from django.contrib import messages
@@ -85,6 +87,79 @@ def admin_index(request):
 
     request.vals["services"] = RVService.objects.filter(domain=request.domain)
     return render(request, "rvadmin/index.html", request.vals)
+
+
+MODERATION_PAGE_SIZE = 25
+MODERATION_STATUSES = ("unmoderated", "moderated", "all")
+MODERATION_DECISIONS = {"public": True, "hidden": False}
+
+
+@login_required
+@admin_page
+def moderate(request):
+    """Review a page of posts and record a public/hidden decision for each."""
+    services = RVService.objects.filter(domain=request.domain).order_by("name")
+
+    service = None
+    service_id = request.GET.get("service", "")
+    if service_id:
+        try:
+            service = services.get(id=int(service_id))
+        except (ValueError, RVService.DoesNotExist):
+            raise Http404("Unknown service")
+
+    status = request.GET.get("status", "unmoderated")
+    if status not in MODERATION_STATUSES:
+        status = "unmoderated"
+
+    if request.method == "POST":
+        decisions = {}
+        for key, value in request.POST.items():
+            if key.startswith("decision_") and value in MODERATION_DECISIONS:
+                try:
+                    decisions[int(key[len("decision_"):])] = MODERATION_DECISIONS[value]
+                except ValueError:
+                    continue
+
+        items = RVItem.objects.filter(domain=request.domain, id__in=decisions)
+        saved = 0
+        with transaction.atomic():
+            for item in items.select_for_update():
+                item.moderated = True
+                item.public = decisions[item.id]
+                item.save(update_fields=["moderated", "public"])
+                saved += 1
+
+        messages.success(request, f"Saved {saved} post{'' if saved == 1 else 's'}.")
+        return HttpResponseRedirect(request.get_full_path())
+
+    items = RVItem.objects.filter(domain=request.domain)
+    if service is not None:
+        items = items.filter(service=service)
+    if status == "unmoderated":
+        items = items.filter(moderated=False)
+    elif status == "moderated":
+        items = items.filter(moderated=True)
+    items = (
+        items.select_related("service")
+        .prefetch_related("rvmedia_set", "rvlink_set")
+        .order_by("-datetime_created", "-id")
+    )
+
+    page_obj = Paginator(items, MODERATION_PAGE_SIZE).get_page(request.GET.get("page"))
+
+    filter_query = request.GET.copy()
+    filter_query.pop("page", None)
+
+    request.vals.update({
+        "services": services,
+        "service": service,
+        "status": status,
+        "statuses": MODERATION_STATUSES,
+        "page_obj": page_obj,
+        "filter_query": filter_query.urlencode(),
+    })
+    return render(request, "rvadmin/moderate.html", request.vals)
 
 
 @login_required
