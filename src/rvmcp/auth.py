@@ -1,8 +1,8 @@
 from contextvars import ContextVar
 
-from asgiref.sync import sync_to_async
 from django.conf import settings
 
+from .db import database_sync_to_async
 from .services import authenticate_token
 
 
@@ -46,7 +46,7 @@ class MCPAuthenticationMiddleware:
         scheme, _, token = authorization.partition(" ")
         client = None
         if scheme.lower() == "bearer" and token:
-            client = await sync_to_async(authenticate_token, thread_sensitive=True)(token)
+            client = await database_sync_to_async(authenticate_token)(token)
         if client is None:
             await _respond(
                 send,

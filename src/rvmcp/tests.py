@@ -5,10 +5,10 @@ from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
 from unittest.mock import patch
 
-from asgiref.sync import async_to_sync
+from asgiref.sync import async_to_sync, sync_to_async
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
-from django.db import IntegrityError, OperationalError, close_old_connections
+from django.db import DEFAULT_DB_ALIAS, IntegrityError, OperationalError, close_old_connections, connections
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from starlette.testclient import TestClient
@@ -555,6 +555,109 @@ class MCPTransportContractTests(MCPTestMixin, TransactionTestCase):
         self.assertEqual(structured["importers"], ["twitter_tweets_js"])
         self.assertEqual(structured["export_formats"], ["json", "ndjson"])
         self.assertTrue(structured["deletion"]["preview_required"])
+
+
+class DroppedDatabaseConnection:
+    """Stands in for a raw DB connection that the database server has closed."""
+
+    def __init__(self, database):
+        self.database = database
+        self.closed = False
+
+    def _lost(self, *args, **kwargs):
+        raise self.database.OperationalError("Lost connection to database server during query")
+
+    cursor = commit = rollback = _lost
+
+    def close(self):
+        self.closed = True
+
+
+@override_settings(MCP_ENABLED=True, MCP_ALLOWED_HOSTS=["testserver"])
+class MCPStaleConnectionTests(MCPTestMixin, TransactionTestCase):
+    def rpc(self, transport, headers, request_id, method, params=None):
+        response = transport.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        return response.json()["result"]
+
+    def initialize(self, transport, headers):
+        result = self.rpc(
+            transport,
+            headers,
+            1,
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "RearVue tests", "version": "1"},
+            },
+        )
+        return {**headers, "MCP-Protocol-Version": result["protocolVersion"]}
+
+    def list_domains(self, transport, headers):
+        result = self.rpc(transport, headers, 2, "tools/call", {"name": "rearvue_v1_list_domains", "arguments": {}})
+        return result["structuredContent"]
+
+    def test_worker_recovers_after_server_closes_idle_connection(self):
+        from rearvue.asgi import RearVueASGIApplication, django_application
+
+        from .server import build_application
+
+        # The SDK's session manager runs once per app, so use a fresh production stack.
+        application = RearVueASGIApplication(django_application, build_application())
+
+        def drop_worker_connection():
+            connection = connections[DEFAULT_DB_ALIAS]
+            connection.ensure_connection()
+            original = connection.connection
+            dropped = DroppedDatabaseConnection(connection.Database)
+            connection.connection = dropped
+            # In-memory SQLite ignores close(); let the dropped connection be
+            # discarded the way a server-backed connection would be.
+            connection.is_in_memory_db = lambda: False
+            return original, dropped
+
+        def restore_worker_connection(original):
+            connection = connections[DEFAULT_DB_ALIAS]
+            del connection.is_in_memory_db
+            original.close()
+
+        headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/json, text/event-stream",
+        }
+        with TestClient(application) as transport:
+            # Requests share one long-lived executor thread, as in a production worker.
+            on_worker = transport.portal.call
+            on_worker(sync_to_async(connections[DEFAULT_DB_ALIAS].ensure_connection, thread_sensitive=True))
+            session_headers = self.initialize(transport, headers)
+            self.assertTrue(self.list_domains(transport, session_headers)["ok"])
+
+            original, dropped = on_worker(sync_to_async(drop_worker_connection, thread_sensitive=True))
+            self.addCleanup(on_worker, sync_to_async(restore_worker_connection, thread_sensitive=True), original)
+            try:
+                missing = transport.post("/mcp", headers={"Accept": headers["Accept"]}, json={})
+                invalid = transport.post(
+                    "/mcp",
+                    headers={**headers, "Authorization": "Bearer rvmcp_unknown_secret"},
+                    json={},
+                )
+                session_headers = self.initialize(transport, headers)
+                listed = self.rpc(transport, session_headers, 3, "tools/list")
+                domains = self.list_domains(transport, session_headers)
+            finally:
+                self.doCleanups()
+
+        self.assertTrue(dropped.closed)
+        self.assertEqual(missing.status_code, 401)
+        self.assertEqual(invalid.status_code, 401)
+        self.assertIn("rearvue_v1_list_domains", {tool["name"] for tool in listed["tools"]})
+        self.assertEqual(domains["ok"], True)
+        self.assertEqual([domain["id"] for domain in domains["domains"]], [self.domain.id])
 
 
 class MCPJobTests(MCPTestMixin, TestCase):
