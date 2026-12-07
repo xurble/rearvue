@@ -12,6 +12,7 @@ from rvmcp import views as rvmcp_views
 urlpatterns = [
     # Examples:
 
+    path('archive-media/<int:media_id>/<str:variant>/', rvmcp_views.archive_media, name='archive_media'),
     path('mcp-download/media/<int:media_id>/', rvmcp_views.download_media, name='mcp_download_media'),
     path('mcp-download/jobs/<int:job_id>/', rvmcp_views.download_job_artifact, name='mcp_download_job_artifact'),
 

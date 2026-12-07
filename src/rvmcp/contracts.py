@@ -95,3 +95,8 @@ class ServicePatchInput(TypedDict, total=False):
     name: NotRequired[str]
     live: NotRequired[bool]
     hide_unmoderated: NotRequired[bool]
+
+
+class MediaManifestEntry(TypedDict):
+    id: int
+    revision: int

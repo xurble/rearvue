@@ -26,7 +26,7 @@
 
                                 {% for m in item.media_list %}
                                     <div class="item {% if m.idx == 0 %}active{% endif %}">
-                                       <img src="/{{m.primary_media}}" alt="{{item.title}}" class="carousel">
+                                       <img src="{{ m.primary_media_url }}" alt="{{item.title}}" class="carousel">
                                     </div>
                                 {% endfor %}
                               </div>
@@ -42,12 +42,12 @@
                               </a>
                             </div>
                         {% else %}
-                            <img src="/{{item.primary_media}}" alt="{{item.title}}" style="max-width:100%">
+                            <img src="{{ item.primary_media_url }}" alt="{{item.title}}" style="max-width:100%">
                         {% endif %}
                     {% elif item.media_type == 2 %}
-                        <video src="/{{item.original_media}}" alt="{{item.title}}" style="max-width:100%" controls{% if item.thumbnail != "" %} poster="/{{item.thumbnail}}"{% endif %}></video>
+                        <video src="{{ item.original_media_url }}" alt="{{item.title}}" style="max-width:100%" controls{% if item.thumbnail != "" %} poster="{{ item.thumbnail_url }}"{% endif %}></video>
                     {% elif item.media_type == 3 %}
-                        <video src="/{{item.original_media}}" alt="{{item.title}}" style="max-width:100%" autoplay loop playsinline></video>
+                        <video src="{{ item.original_media_url }}" alt="{{item.title}}" style="max-width:100%" autoplay loop playsinline></video>
                     {% endif %}
                 </div>
                 {% endif %}

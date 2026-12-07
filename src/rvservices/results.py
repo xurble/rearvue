@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import flickrapi
@@ -29,6 +30,20 @@ OPERATIONAL_EXCEPTIONS = (
 )
 
 
+@contextmanager
+def locked_provider_item(candidate, *, protect_imported_media=False):
+    # Recheck under the same item lock as MCP media writes and completion.
+    # A provider may have selected this item before an MCP import committed.
+    with transaction.atomic():
+        item = type(candidate).objects.select_for_update().filter(pk=candidate.pk).first()
+        if item and (
+            item.mcp_media_completed
+            or (protect_imported_media and item.rvmedia_set.exclude(mcp_content_sha256="").exists())
+        ):
+            item = None
+        yield item
+
+
 def snapshot_media_ids(item) -> list[int]:
     """Record media rows that must survive until replacement fully succeeds."""
 
@@ -48,6 +63,8 @@ def complete_media_replacement(item, previous_media_ids: list[int]) -> None:
 def fail_media_replacement(item, previous_media_ids: list[int]) -> None:
     """Discard staged rows, preserve prior media, and make the item retryable."""
 
+    if transaction.get_connection().in_atomic_block and transaction.get_rollback():
+        return
     staged_media = item.rvmedia_set.exclude(id__in=previous_media_ids)
     staged_rows = list(staged_media)
     staged_media.delete()

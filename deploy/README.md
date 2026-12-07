@@ -32,6 +32,18 @@ python -m venv .venv
 .venv/bin/pip install -r src/requirements.txt
 ```
 
+Install FFmpeg for video imports through MCP. The ASGI service runs
+`REARVUE_MCP_FFMPEG_EXECUTABLE` to generate a poster from the original MP4.
+Keep the generated-media directory outside the Nginx `/media/` alias. The
+application serves imported originals and posters at `/archive-media/`. Keep
+that route outside any proxy or CDN cache rule so privacy changes take effect
+on subsequent requests.
+
+Set `REARVUE_MCP_PROXY_MAX_REQUEST_BODY_BYTES` to the smallest request body
+limit enforced by the proxies in front of MCP. The application uses that
+value and its own request cap to calculate the available inline and chunk
+sizes. The included Nginx configuration uses 3 MiB.
+
 Before running any Django command, copy `src/rearvue/settings_server.py.example`
 to the ignored `src/rearvue/settings_server.py`. Install a filled,
 service-account-readable copy of `deploy/rearvue.env.example` at

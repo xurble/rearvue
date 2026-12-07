@@ -17,6 +17,7 @@ from .services import (
     audit,
     normalize_raw_data,
     require_domain,
+    request_body_limit,
     require_scope,
     sanitize_caption,
 )
@@ -28,7 +29,7 @@ ARCHIVE_REQUEST_ENVELOPE_RESERVE_BYTES = 16 * 1024
 def maximum_archive_bytes():
     request_capacity = max(
         0,
-        settings.MCP_MAX_REQUEST_BODY_BYTES - ARCHIVE_REQUEST_ENVELOPE_RESERVE_BYTES,
+        request_body_limit() - ARCHIVE_REQUEST_ENVELOPE_RESERVE_BYTES,
     )
     base64_capacity = (request_capacity // 4) * 3
     return min(settings.MCP_MAX_ARCHIVE_BYTES, base64_capacity)

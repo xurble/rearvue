@@ -14,6 +14,7 @@ from rvservices.results import (
     OperationResult,
     complete_media_replacement,
     fail_media_replacement,
+    locked_provider_item,
     log_safe_exception,
     snapshot_media_ids,
 )
@@ -85,20 +86,23 @@ def _ingest_rss_service(service):
                     "datetime_created": created_at,
                 },
             )
-            item.title = post.title
-            item.caption = sanitize_caption_html(post.body)
-            item.datetime_created = created_at
-            item.date_created = datetime.date(
-                year=item.datetime_created.year,
-                month=item.datetime_created.month,
-                day=item.datetime_created.day,
-            )
-            item.remote_url = post.link
-            item.raw_data = str(post.id)
-            if post.enclosures.count() == 0 and item.mirror_state == 0:
-                item.mirror_state = 1
-            item.save()
-            result += OperationResult(processed=1)
+            with locked_provider_item(item) as item:
+                if item is None:
+                    continue
+                item.title = post.title
+                item.caption = sanitize_caption_html(post.body)
+                item.datetime_created = created_at
+                item.date_created = datetime.date(
+                    year=item.datetime_created.year,
+                    month=item.datetime_created.month,
+                    day=item.datetime_created.day,
+                )
+                item.remote_url = post.link
+                item.raw_data = str(post.id)
+                if post.enclosures.count() == 0 and item.mirror_state == 0:
+                    item.mirror_state = 1
+                item.save()
+                result += OperationResult(processed=1)
         except OPERATIONAL_EXCEPTIONS as exc:
             log_safe_exception(
                 logger,
@@ -117,33 +121,37 @@ def mirror_rss(specific_item=None):
     else:
         queue = RVItem.objects.filter(
             mirror_state=0,
+            mcp_media_completed=False,
             service__type="rss",
             service__live=True,
-        )[:50]
+        ).exclude(rvmedia__mcp_content_sha256__gt="")[:50]
 
     result = OperationResult()
-    for item in queue:
-        previous_media_ids = snapshot_media_ids(item)
-        try:
-            post = Post.objects.get(id=int(item.raw_data))
+    for candidate in queue:
+        with locked_provider_item(candidate, protect_imported_media=True) as item:
+            if item is None:
+                continue
+            previous_media_ids = snapshot_media_ids(item)
+            try:
+                post = Post.objects.get(id=int(item.raw_data))
 
-            for enclosure in post.enclosures.all():
-                if not enclosure.type.startswith(("image/", "video/")):
-                    continue
-                _mirror_rss_enclosure(item, enclosure)
+                for enclosure in post.enclosures.all():
+                    if not enclosure.type.startswith(("image/", "video/")):
+                        continue
+                    _mirror_rss_enclosure(item, enclosure)
 
-            complete_media_replacement(item, previous_media_ids)
-            result += OperationResult(processed=1)
-        except OPERATIONAL_EXCEPTIONS as exc:
-            fail_media_replacement(item, previous_media_ids)
-            log_safe_exception(
-                logger,
-                "RSS mirror failed service_id=%s item_id=%s",
-                item.service_id,
-                item.id,
-                exc=exc,
-            )
-            result += OperationResult(failed=1)
+                complete_media_replacement(item, previous_media_ids)
+                result += OperationResult(processed=1)
+            except OPERATIONAL_EXCEPTIONS as exc:
+                fail_media_replacement(item, previous_media_ids)
+                log_safe_exception(
+                    logger,
+                    "RSS mirror failed service_id=%s item_id=%s",
+                    item.service_id,
+                    item.id,
+                    exc=exc,
+                )
+                result += OperationResult(failed=1)
     return result
 
 
@@ -191,23 +199,26 @@ def find_rss_links(specific_item=None):
         )[:50]
 
     result = OperationResult()
-    for item in queue:
-        try:
-            last_link = _find_last_rss_link(item.caption)
-            if last_link:
-                _update_rss_link(item, last_link)
-            item.mirror_state = 2
-            item.save(update_fields=["mirror_state"])
-            result += OperationResult(processed=1)
-        except OPERATIONAL_EXCEPTIONS as exc:
-            log_safe_exception(
-                logger,
-                "RSS link discovery failed service_id=%s item_id=%s",
-                item.service_id,
-                item.id,
-                exc=exc,
-            )
-            result += OperationResult(failed=1)
+    for candidate in queue:
+        with locked_provider_item(candidate) as item:
+            if item is None:
+                continue
+            try:
+                last_link = _find_last_rss_link(item.caption)
+                if last_link:
+                    _update_rss_link(item, last_link)
+                item.mirror_state = 2
+                item.save(update_fields=["mirror_state"])
+                result += OperationResult(processed=1)
+            except OPERATIONAL_EXCEPTIONS as exc:
+                log_safe_exception(
+                    logger,
+                    "RSS link discovery failed service_id=%s item_id=%s",
+                    item.service_id,
+                    item.id,
+                    exc=exc,
+                )
+                result += OperationResult(failed=1)
     return result
 
 

@@ -342,6 +342,7 @@ def media_mirror(job, report):
         rss_service,
         twitter_service,
     )
+    from rvservices.results import complete_media_replacement, locked_provider_item
     from rvsite.models import RVItem
 
     item_ids = job.payload.get("item_ids", [])
@@ -355,8 +356,13 @@ def media_mirror(job, report):
     report(current=0, total=len(items))
     failures = []
     processed = 0
+    skipped = 0
     for index, item in enumerate(items, start=1):
         try:
+            if item.mcp_media_completed:
+                skipped += 1
+                report(current=index, total=len(items))
+                continue
             if item.service.type == "twitter":
                 result = twitter_service.mirror_twitter(specific_item=item)
             elif item.service.type == "rss":
@@ -364,25 +370,31 @@ def media_mirror(job, report):
             elif item.service.type == "instagram":
                 result = instagram_graph_service.mirror_instagram(specific_item=item)
             elif item.service.type == "flickr":
-                client = flickr_service._flickr_client(item.service)
-                previous_ids = set(item.rvmedia_set.values_list("id", flat=True))
-                flickr_service._mirror_flickr_item(client, item)
-                from rvservices.results import complete_media_replacement
-
-                complete_media_replacement(item, previous_ids)
+                with locked_provider_item(item, protect_imported_media=True) as current:
+                    if current is None:
+                        skipped += 1
+                        report(current=index, total=len(items))
+                        continue
+                    client = flickr_service._flickr_client(current.service)
+                    previous_ids = list(current.rvmedia_set.values_list("id", flat=True))
+                    flickr_service._mirror_flickr_item(client, current)
+                    complete_media_replacement(current, previous_ids)
                 result = None
             else:
                 raise ValueError("Unsupported service type")
             if result is not None and result.failed:
                 raise ValueError("Media mirroring failed")
-            processed += 1
+            if result is not None and not result.processed:
+                skipped += 1
+            else:
+                processed += 1
         except Exception:
             logger.exception("MCP media mirror failed", extra={"job_id": job.id, "item_id": item.id})
             failures.append({"item_id": item.id, "code": "mirror_failed"})
         report(current=index, total=len(items))
     job.failures = failures
     job.save(update_fields=["failures", "updated_at"])
-    return {"processed": processed, "failed": len(failures)}
+    return {"processed": processed, "failed": len(failures), "skipped": skipped}
 
 
 @register_job("link_enrichment")

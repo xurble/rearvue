@@ -27,6 +27,7 @@ from rvservices.results import (
     OperationResult,
     complete_media_replacement,
     fail_media_replacement,
+    locked_provider_item,
     log_safe_exception,
     snapshot_media_ids,
 )
@@ -287,90 +288,94 @@ def mirror_instagram(specific_item=None):
         queue = list(
             RVItem.objects.filter(
                 mirror_state=0,
+                mcp_media_completed=False,
                 service__type="instagram",
                 service__live=True,
-            )[:50]
+            ).exclude(rvmedia__mcp_content_sha256__gt="")[:50]
         )
 
     result = OperationResult()
-    for item in queue:
-        previous_media_ids = snapshot_media_ids(item)
-        try:
-            logger.info(
-                "Mirroring Instagram service_id=%s item_id=%s",
-                item.service_id,
-                item.id,
-            )
-            data = json.loads(item.raw_data or "{}")
+    for candidate in queue:
+        with locked_provider_item(candidate, protect_imported_media=True) as item:
+            if item is None:
+                continue
+            previous_media_ids = snapshot_media_ids(item)
+            try:
+                logger.info(
+                    "Mirroring Instagram service_id=%s item_id=%s",
+                    item.service_id,
+                    item.id,
+                )
+                data = json.loads(item.raw_data or "{}")
 
-            media_items = _media_items_from_raw(data)
-            if not media_items:
-                raise ValueError("Instagram item has no media payloads")
+                media_items = _media_items_from_raw(data)
+                if not media_items:
+                    raise ValueError("Instagram item has no media payloads")
 
-            for media_item in media_items:
-                rvm = RVMedia()
-                rvm.item = item
-                rvm.save()
+                for media_item in media_items:
+                    rvm = RVMedia()
+                    rvm.item = item
+                    rvm.save()
 
-                media_url = media_item.get("media_url")
-                if not media_url:
-                    raise ValueError("Instagram media payload has no media URL")
+                    media_url = media_item.get("media_url")
+                    if not media_url:
+                        raise ValueError("Instagram media payload has no media URL")
 
-                content = _download_binary(media_url)
+                    content = _download_binary(media_url)
 
-                mtype = media_item.get("media_type") or "IMAGE"
+                    mtype = media_item.get("media_type") or "IMAGE"
 
-                if mtype == "IMAGE":
-                    ext = "jpg"
-                    rvm.media_type = 1
-                    output_path = rvm.make_original_path(ext)
-                    rvm.save(update_fields=["media_type", "original_media"])
-                    target_path = utils.write_media_content(output_path, content)
+                    if mtype == "IMAGE":
+                        ext = "jpg"
+                        rvm.media_type = 1
+                        output_path = rvm.make_original_path(ext)
+                        rvm.save(update_fields=["media_type", "original_media"])
+                        target_path = utils.write_media_content(output_path, content)
 
-                    img = Image.open(target_path)
-                    ratio = float(img.size[0]) / float(img.size[1])
-                    w = 300
-                    h = max(1, int(300 / ratio))
-                    img = img.resize((w, h), Image.BICUBIC)
-                    output_path = rvm.make_thumbnail_path(ext)
-                    rvm.save(update_fields=["thumbnail"])
-                    target_path = utils.make_full_path(output_path)
-                    img.save(target_path)
-
-                elif mtype == "VIDEO":
-                    ext = "mp4"
-                    rvm.media_type = 2
-                    output_path = rvm.make_original_path(ext)
-                    rvm.save(update_fields=["media_type", "original_media"])
-                    target_path = utils.write_media_content(output_path, content)
-
-                    thumbnail_url = media_item.get("thumbnail_url")
-                    if thumbnail_url:
-                        tdata = _download_binary(thumbnail_url)
-                        output_path = rvm.make_thumbnail_path("jpg")
+                        img = Image.open(target_path)
+                        ratio = float(img.size[0]) / float(img.size[1])
+                        w = 300
+                        h = max(1, int(300 / ratio))
+                        img = img.resize((w, h), Image.BICUBIC)
+                        output_path = rvm.make_thumbnail_path(ext)
                         rvm.save(update_fields=["thumbnail"])
-                        target_path = utils.write_media_content(output_path, tdata)
-                else:
-                    raise ValueError("Unsupported Instagram media type")
+                        target_path = utils.make_full_path(output_path)
+                        img.save(target_path)
 
-                rvm.primary_media = rvm.original_media
-                rvm.save()
+                    elif mtype == "VIDEO":
+                        ext = "mp4"
+                        rvm.media_type = 2
+                        output_path = rvm.make_original_path(ext)
+                        rvm.save(update_fields=["media_type", "original_media"])
+                        target_path = utils.write_media_content(output_path, content)
 
-            if not item.rvmedia_set.exists():
-                raise ValueError("Instagram item produced no mirrored media")
-            complete_media_replacement(item, previous_media_ids)
-            result += OperationResult(processed=1)
+                        thumbnail_url = media_item.get("thumbnail_url")
+                        if thumbnail_url:
+                            tdata = _download_binary(thumbnail_url)
+                            output_path = rvm.make_thumbnail_path("jpg")
+                            rvm.save(update_fields=["thumbnail"])
+                            target_path = utils.write_media_content(output_path, tdata)
+                    else:
+                        raise ValueError("Unsupported Instagram media type")
 
-        except OPERATIONAL_EXCEPTIONS as exc:
-            fail_media_replacement(item, previous_media_ids)
-            log_safe_exception(
-                logger,
-                "Instagram mirror failed service_id=%s item_id=%s",
-                item.service_id,
-                item.id,
-                exc=exc,
-            )
-            result += OperationResult(failed=1)
+                    rvm.primary_media = rvm.original_media
+                    rvm.save()
+
+                if not item.rvmedia_set.exists():
+                    raise ValueError("Instagram item produced no mirrored media")
+                complete_media_replacement(item, previous_media_ids)
+                result += OperationResult(processed=1)
+
+            except OPERATIONAL_EXCEPTIONS as exc:
+                fail_media_replacement(item, previous_media_ids)
+                log_safe_exception(
+                    logger,
+                    "Instagram mirror failed service_id=%s item_id=%s",
+                    item.service_id,
+                    item.id,
+                    exc=exc,
+                )
+                result += OperationResult(failed=1)
     return result
 
 
@@ -391,6 +396,13 @@ def fix_instagram_item(itemid):
     if not svc.credentials.get("access_token"):
         return (False, "Instagram service has no access token")
 
+    with locked_provider_item(dbitem, protect_imported_media=True) as current:
+        if current is None:
+            return (True, "Imported media is already managed by RearVue MCP")
+        return _repair_instagram_item(current, svc)
+
+
+def _repair_instagram_item(dbitem, svc):
     try:
         maybe_refresh_service_token(svc)
         svc.refresh_from_db()
@@ -467,22 +479,25 @@ def sync_instagram_service(service: RVService) -> OperationResult:
                     "datetime_created": created_at,
                 },
             )
-            cap = post_data.get("caption") or ""
-            if cap:
-                item.title = cap[:512]
-            else:
-                item.title = ""
+            with locked_provider_item(item) as item:
+                if item is None:
+                    continue
+                cap = post_data.get("caption") or ""
+                if cap:
+                    item.title = cap[:512]
+                else:
+                    item.title = ""
 
-            item.datetime_created = created_at
-            item.date_created = item.datetime_created.date()
-            item.remote_url = (post_data.get("permalink") or "")[:512]
-            item.raw_data = json.dumps(post_data)
-            item.save()
+                item.datetime_created = created_at
+                item.date_created = item.datetime_created.date()
+                item.remote_url = (post_data.get("permalink") or "")[:512]
+                item.raw_data = json.dumps(post_data)
+                item.save()
 
-            item_result = OperationResult(processed=1)
-            if item.mirror_state == 0:
-                item_result += mirror_instagram(specific_item=item)
-            result += item_result
+                item_result = OperationResult(processed=1)
+                if item.mirror_state == 0:
+                    item_result += mirror_instagram(specific_item=item)
+                result += item_result
         except OPERATIONAL_EXCEPTIONS as exc:
             log_safe_exception(
                 logger,

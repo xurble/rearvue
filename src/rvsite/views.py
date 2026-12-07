@@ -123,7 +123,7 @@ def show_day(request, year, month, day):
     q = (
         Q(domain=request.domain)
         & Q(date_created=the_date)
-        & Q(mirror_state=1)
+        & Q(mirror_state__gte=1)
     )
     if request.user != request.domain.owner:
         q &= Q(public=True)
