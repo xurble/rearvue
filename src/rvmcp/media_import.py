@@ -118,13 +118,6 @@ def begin_media_upload(client, item_id, size, sha256, *, attachment_key=None, me
     now = timezone.now()
     uploads = MCPMediaUpload.objects.filter(client=client)
     uploads.filter(expires_at__lte=now).delete()
-    upload = uploads.filter(
-        item=item, domain_id=item.domain_id, size=size, sha256=sha256,
-        target_media_id=media_id, expected_revision=expected_revision, attachment_key=attachment_key or "",
-    ).first()
-    if upload:
-        return _upload_result(upload)
-
     existing, done = _match_target(item, media_id, expected_revision, attachment_key, sha256)
     if done:
         return {
@@ -133,7 +126,15 @@ def begin_media_upload(client, item_id, size, sha256, *, attachment_key=None, me
             "media": serialize_media(existing),
         }
 
-    if uploads.filter(response__isnull=True).count() >= settings.MCP_MAX_ACTIVE_MEDIA_UPLOADS:
+    active_uploads = uploads.filter(response__isnull=True)
+    upload = active_uploads.filter(
+        item=item, domain_id=item.domain_id, size=size, sha256=sha256,
+        target_media_id=media_id, expected_revision=expected_revision, attachment_key=attachment_key or "",
+    ).first()
+    if upload:
+        return _upload_result(upload)
+
+    if active_uploads.count() >= settings.MCP_MAX_ACTIVE_MEDIA_UPLOADS:
         raise MCPServiceError("limit_exceeded", "This client has too many active uploads.", retryable=True)
     upload = uploads.create(
         client=client, item=item, domain_id=item.domain_id, target_media_id=media_id, expected_revision=expected_revision,
@@ -173,6 +174,12 @@ def append_media_upload(client, upload_id, offset, content_base64):
     return _upload_result(upload)
 
 
+def _reject_media_upload(upload, item, error):
+    upload.delete()
+    _audit_error(upload.client, "commit_media_upload", error, domain=item.domain)
+    return error.as_result()
+
+
 def commit_media_upload(client, upload_id):
     with media_write_transaction() as paths:
         client = _lock_client(client)
@@ -182,6 +189,14 @@ def commit_media_upload(client, upload_id):
         item = lock_media_item(client, upload.item_id)
         if upload.size > settings.MCP_MAX_MEDIA_BYTES:
             raise MCPServiceError("limit_exceeded", "The upload exceeds the current configured media limit.")
+        try:
+            media, done = _match_target(
+                item, upload.target_media_id, upload.expected_revision, upload.attachment_key, upload.sha256
+            )
+        except MCPServiceError as error:
+            if error.retryable:
+                raise
+            return _reject_media_upload(upload, item, error)
         if upload.received != upload.size:
             raise MCPServiceError(
                 "upload_incomplete", "The upload still needs additional chunks.",
@@ -194,13 +209,8 @@ def commit_media_upload(client, upload_id):
         content = buffer.getvalue()
         if len(content) != upload.size or hashlib.sha256(content).hexdigest() != upload.sha256:
             error = MCPServiceError("checksum_mismatch", "Uploaded bytes did not match the declaration. Begin a new upload.")
-            upload.delete()
-            _audit_error(client, "commit_media_upload", error, domain=item.domain)
-            return error.as_result()
+            return _reject_media_upload(upload, item, error)
 
-        media, done = _match_target(
-            item, upload.target_media_id, upload.expected_revision, upload.attachment_key, upload.sha256
-        )
         if not done:
             kind = _inspect_media(content)
             if media is None:

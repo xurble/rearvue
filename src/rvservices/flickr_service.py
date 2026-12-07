@@ -130,7 +130,8 @@ def _upsert_flickr_item(service, config, photo, upload_date):
             "datetime_created": taken_datetime,
         },
     )
-    with locked_provider_item(item) as item:
+    # Provider visibility still applies when MCP owns the stored media.
+    with locked_provider_item(item, allow_completed=True) as item:
         if item is None:
             return
         item.title = photo["title"]

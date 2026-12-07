@@ -10,6 +10,8 @@ from itertools import count
 from pathlib import Path
 from unittest import skipUnless
 from unittest.mock import patch
+from urllib.parse import urlsplit
+from xml.etree import ElementTree
 
 from django.conf import settings
 from django.test import Client, TransactionTestCase, override_settings
@@ -17,7 +19,9 @@ from django.utils import timezone
 from PIL import Image
 from starlette.testclient import TestClient
 
+from rvservices.flickr_service import _upsert_flickr_item
 from rvservices.rss_service import mirror_rss
+from rvsite.management.commands.update_content import Command as UpdateContent
 from rvsite.models import RVItem, RVMedia, RVService
 
 from .jobs import run_one_job
@@ -62,7 +66,7 @@ class MediaImportTransportTests(MCPTestMixin, TransactionTestCase):
         self.assertIn("structuredContent", result, result)
         body = result["structuredContent"]
         if error:
-            self.assertEqual(body["error"]["code"], error, body)
+            self.assertEqual(body.get("error", {}).get("code"), error, body)
         else:
             self.assertTrue(body["ok"], body)
         return body
@@ -303,3 +307,127 @@ class MediaImportTransportTests(MCPTestMixin, TransactionTestCase):
             self.assertEqual(mirror_rss(specific_item=stale_candidate).failed, 0)
             provider_fetch.assert_not_called()
         self.assertTrue(RVMedia.objects.filter(pk=committed["id"]).exists())
+
+    def test_completed_flickr_repair_follows_provider_privacy(self):
+        self.service.type = RVService.Type.FLICKR
+        self.service.save(update_fields=["type"])
+        item = self.call("create_item", item=self.payload("flickr-1"))["item"]
+        png = self.image()
+        media = self.upload(self.begin(item["id"], png, attachment_key="photo"), png)
+        completed = self.finalize(item, [media])["item"]
+        original = f"/archive-media/{media['id']}/original/"
+        poster = f"/archive-media/{media['id']}/thumbnail/"
+        self.assertEqual(self.archive(original).content, png)
+        self.assertEqual(self.archive(poster).status_code, 200)
+
+        _upsert_flickr_item(self.service, {"username": "owner"}, {
+            "id": item["item_id"], "title": "Private Flickr photo",
+            "description": {"_content": "Updated caption"}, "ispublic": 0,
+        }, int(timezone.now().timestamp()))
+
+        current = self.call("get_item", item_id=item["id"], include_media=True)["item"]
+        self.assertFalse(current["public"])
+        self.assertEqual(current["title"], "Private Flickr photo")
+        self.assertEqual(current["mirror_state"], completed["mirror_state"])
+        self.assertTrue(current["mcp_media_completed"])
+        self.assertEqual(current["media"][0]["revision"], media["revision"])
+        self.assertEqual(self.archive(original).status_code, 404)
+        self.assertEqual(self.archive(poster).status_code, 404)
+
+    def test_archive_media_resolves_primary_name_before_an_alias_collision(self):
+        self.domain.alt_domain = "https://private.example/"
+        self.domain.save(update_fields=["alt_domain"])
+        self.client.domains.add(self.other_domain)
+        png = self.image()
+
+        for service, host in ((self.service, "archive.example"), (self.other_service, "private.example")):
+            item = self.call("create_item", item=self.payload(service_id=service.id))["item"]
+            media = self.upload(self.begin(item["id"], png, attachment_key="photo"), png)
+            self.finalize(item, [media])
+            url = f"/archive-media/{media['id']}/original/"
+            self.assertEqual(self.archive(url, host=host).content, png)
+            other_host = "private.example" if host == "archive.example" else "archive.example"
+            self.assertEqual(self.archive(url, host=other_host).status_code, 404)
+
+    def test_begin_uses_live_attachment_after_deletion_or_replacement(self):
+        item = self.call("create_item", item=self.payload())["item"]
+        original, replacement = self.image(), self.image("blue")
+        target = {"attachment_key": "photo"}
+        upload = self.begin(item["id"], original, **target)
+        initial = self.upload(upload, original)
+        changed = self.call("update_media", media_id=initial["id"], patch={
+            "expected_revision": initial["revision"],
+            "content_base64": base64.b64encode(replacement).decode(),
+        })["media"]
+        self.begin(item["id"], original, error="identity_conflict", **target)
+        self.assertEqual(self.begin(item["id"], replacement, **target)["media"], changed)
+
+        replacement_upload = self.begin(
+            item["id"], original, media_id=changed["id"], expected_revision=changed["revision"]
+        )
+        revised = self.upload(replacement_upload, original)
+        changed_again = self.call("update_media", media_id=revised["id"], patch={
+            "expected_revision": revised["revision"],
+            "content_base64": base64.b64encode(replacement).decode(),
+        })["media"]
+        self.begin(
+            item["id"], original, media_id=changed["id"], expected_revision=changed["revision"],
+            error="revision_conflict",
+        )
+        self.assertEqual(
+            self.call("commit_media_upload", upload_id=replacement_upload["upload_id"])["media"],
+            revised,
+        )
+
+        preview = self.call(
+            "preview_delete", domain_id=self.domain.id, resource="media", ids=[changed_again["id"]]
+        )["preview"]
+        self.call("confirm_delete", preview_id=preview["id"], confirmation_token=preview["confirmation_token"])
+        restart = self.begin(item["id"], original, **target)
+        self.assertIsNone(restart["media"])
+        self.assertNotEqual(restart["upload_id"], upload["upload_id"])
+        recreated = self.upload(restart, original)
+        self.assertNotEqual(recreated["id"], initial["id"])
+        self.assertEqual(RVMedia.objects.filter(item_id=item["id"]).count(), 1)
+        self.assertEqual(self.call("commit_media_upload", upload_id=upload["upload_id"])["media"], initial)
+
+    @override_settings(MCP_MAX_ACTIVE_MEDIA_UPLOADS=1)
+    def test_terminal_target_conflict_releases_the_upload_quota(self):
+        item = self.call("create_item", item=self.payload())["item"]
+        original, replacement, concurrent = self.image(), self.image("blue"), self.image("red")
+        media = self.upload(self.begin(item["id"], original, attachment_key="photo"), original)
+        active = self.begin(item["id"], replacement, media_id=media["id"], expected_revision=media["revision"])
+        self.append(active, 0, replacement)
+        edited = self.call("update_media", media_id=media["id"], patch={
+            "expected_revision": media["revision"],
+            "content_base64": base64.b64encode(concurrent).decode(),
+        })["media"]
+        self.call("commit_media_upload", upload_id=active["upload_id"], error="revision_conflict")
+        self.assertFalse(MCPMediaUpload.objects.filter(pk=active["upload_id"]).exists())
+        self.assertFalse(MCPMediaChunk.objects.filter(upload_id=active["upload_id"]).exists())
+        resumed = self.begin(item["id"], replacement, media_id=media["id"], expected_revision=edited["revision"])
+        self.assertEqual(self.upload(resumed, replacement)["id"], media["id"])
+
+    @override_settings(ALLOWED_HOSTS=["testserver", "archive.example", "feed.example"])
+    def test_rss_emits_served_media_urls_with_the_public_origin_and_preserves_legacy_paths(self):
+        self.domain.alt_domain = "http://feed.example/"
+        self.domain.save(update_fields=["alt_domain"])
+        png = self.image()
+        item = self.call("create_item", item=self.payload("feed-import"))["item"]
+        media = self.upload(self.begin(item["id"], png, attachment_key="photo"), png)
+        self.finalize(item, [media])
+        legacy = create_item(self.client, self.payload("feed-legacy"))
+        RVMedia.objects.create(item=legacy, media_type=1, original_media="media/archive.example/legacy.jpg")
+        private = self.call("create_item", item=self.payload("feed-private", public=False))["item"]
+        private_media = self.upload(self.begin(private["id"], png, attachment_key="photo"), png)
+        self.finalize(private, [private_media])
+
+        feed_path = self.storage / "media" / self.domain.name / "rss.xml"
+        feed_path.parent.mkdir(parents=True)
+        UpdateContent()._generate_domain_feed(self.domain)
+        document = ElementTree.parse(feed_path)
+        urls = {entry.attrib["url"] for entry in document.findall(".//{http://search.yahoo.com/mrss/}content")}
+        original_url = f"http://feed.example/archive-media/{media['id']}/original/"
+        self.assertEqual(urls, {original_url, "http://feed.example/media/archive.example/legacy.jpg"})
+        endpoint = urlsplit(original_url)
+        self.assertEqual(self.archive(endpoint.path, host=endpoint.netloc).content, png)

@@ -31,13 +31,13 @@ OPERATIONAL_EXCEPTIONS = (
 
 
 @contextmanager
-def locked_provider_item(candidate, *, protect_imported_media=False):
+def locked_provider_item(candidate, *, protect_imported_media=False, allow_completed=False):
     # Recheck under the same item lock as MCP media writes and completion.
     # A provider may have selected this item before an MCP import committed.
     with transaction.atomic():
         item = type(candidate).objects.select_for_update().filter(pk=candidate.pk).first()
         if item and (
-            item.mcp_media_completed
+            (item.mcp_media_completed and not allow_completed)
             or (protect_imported_media and item.rvmedia_set.exclude(mcp_content_sha256="").exists())
         ):
             item = None
