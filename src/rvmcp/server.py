@@ -1,7 +1,6 @@
 import logging
 from typing import Any
 
-from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db.models import Count
 from mcp.server.mcpserver import MCPServer
@@ -56,6 +55,7 @@ from .contracts import (
     ServiceCreateInput,
     ServicePatchInput,
 )
+from .db import database_sync_to_async
 from .destruction import confirm_delete, preview_delete
 from .exports import export_json_page, submit_export
 from .jobs import registered_operations
@@ -101,7 +101,7 @@ def _client():
 
 async def _run(callback):
     try:
-        return await sync_to_async(callback, thread_sensitive=True)()
+        return await database_sync_to_async(callback)()
     except MCPServiceError as exc:
         return exc.as_result()
     except Exception:
@@ -532,8 +532,9 @@ async def delete_confirm(preview_id: int, confirmation_token: str) -> dict[str, 
     return await _run(lambda: confirm_delete(_client(), preview_id, confirmation_token))
 
 
-# mcp 2.x takes transport settings here rather than on the server constructor.
-def create_mcp_application():
+def build_application():
+    # mcp 2.x takes transport settings here rather than on the server constructor.
+    # Each app owns a session manager that can only be started once.
     return mcp.streamable_http_app(
         streamable_http_path="/",
         stateless_http=True,
@@ -547,4 +548,4 @@ def create_mcp_application():
     )
 
 
-application = create_mcp_application()
+application = build_application()

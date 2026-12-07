@@ -33,13 +33,13 @@ class MediaImportTransportTests(MCPTestMixin, TransactionTestCase):
         super().setUp()
         from rearvue.asgi import RearVueASGIApplication, django_application
 
-        from .server import create_mcp_application
+        from .server import build_application
 
         self.service.type = RVService.Type.RSS
         self.service.save(update_fields=["type"])
         self.storage = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(override_settings(DATA_STORE=self.storage, MCP_GENERATED_ROOT=self.storage / "managed"))
-        application = RearVueASGIApplication(django_application, create_mcp_application())
+        application = RearVueASGIApplication(django_application, build_application())
         self.transport = self.enterContext(TestClient(application))
         self.next_call_id = count(1)
         self.headers = {
