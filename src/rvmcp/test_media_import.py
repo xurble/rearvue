@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 from django.conf import settings
-from django.db import DatabaseError, connection, transaction
+from django.db import DatabaseError, connection, connections, transaction
 from django.test import Client, TransactionTestCase, override_settings
 from django.utils import timezone
 from PIL import Image
@@ -742,6 +742,38 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
         ):
             self.assertEqual(mirror_twitter(specific_item=self.item), OperationResult(failed=1))
 
+        self.assertFalse(RVMedia.objects.filter(item=self.item).exists())
+        self.assertEqual(self.provider_files(), [])
+
+    def test_staged_media_is_discarded_when_the_publish_commit_fails(self):
+        fetched = []
+
+        def fetch(*_args, **_kwargs):
+            fetched.append(True)
+            return SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+
+        database = connections["default"]
+        real_commit = database.commit
+        failed_commits = []
+
+        def commit():
+            # Staging writes run in autocommit, so the first commit after the download is
+            # the publish transaction.
+            if fetched and not failed_commits:
+                failed_commits.append(True)
+                raise DatabaseError("commit failed")
+            real_commit()
+
+        with (
+            patch("rvservices.twitter_service.utils.get_public_url", side_effect=fetch),
+            patch.object(database, "commit", side_effect=commit),
+            self.assertLogs("rvservices.twitter_service", level="ERROR"),
+        ):
+            self.assertEqual(mirror_twitter(specific_item=self.item), OperationResult(failed=1))
+
+        self.assertEqual(failed_commits, [True])
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.mirror_state, 0)
         self.assertFalse(RVMedia.objects.filter(item=self.item).exists())
         self.assertEqual(self.provider_files(), [])
 

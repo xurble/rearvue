@@ -172,13 +172,17 @@ def complete_media_replacement(claim, *, replace_existing=True) -> bool:
     or completed media, or another pass published, while the provider was fetching.
     """
     with publish_provider_item(claim) as item:
-        if item is not None:
+        published = item is not None
+        if published:
             if replace_existing and claim.media_ids:
                 item.rvmedia_set.filter(id__in=claim.media_ids).delete()
             item.mirror_state = 1
             item.save(update_fields=["mirror_state"])
-            claim.staged.clear()
-            return True
+    if published:
+        # Stop tracking only after the publish committed. If the commit fails, the error
+        # propagates and the caller's failure path still discards the staged rows.
+        claim.staged.clear()
+        return True
     _discard_staged_media(claim)
     return False
 
