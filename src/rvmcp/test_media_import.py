@@ -408,6 +408,38 @@ class MediaImportTransportTests(MCPTestMixin, TransactionTestCase):
         resumed = self.begin(item["id"], replacement, media_id=media["id"], expected_revision=edited["revision"])
         self.assertEqual(self.upload(resumed, replacement)["id"], media["id"])
 
+    def test_archive_media_follows_the_public_visibility_rule_for_held_posts(self):
+        self.service.hide_unmoderated = True
+        self.service.save(update_fields=["hide_unmoderated"])
+        png = self.image()
+        urls, items = {}, {}
+        for key, fields in (
+            ("held", {"public": True, "moderated": False}),
+            ("approved", {"public": True, "moderated": True}),
+            ("private", {"public": False, "moderated": True}),
+        ):
+            item = self.call("create_item", item=self.payload(f"visibility-{key}", **fields))["item"]
+            media = self.upload(self.begin(item["id"], png, attachment_key="photo"), png)
+            self.finalize(item, [media])
+            urls[key] = [f"/archive-media/{media['id']}/{variant}/" for variant in ("original", "thumbnail")]
+            items[key] = item["id"]
+        self.assertEqual(list(RVItem.objects.held_for_moderation().values_list("pk", flat=True)), [items["held"]])
+
+        for url in urls["approved"]:
+            self.assertEqual(self.archive(url).status_code, 200)
+        self.assertEqual(self.archive(urls["approved"][0]).content, png)
+        for key in ("held", "private"):
+            for url in urls[key]:
+                response = self.archive(url)
+                self.assertEqual((response.status_code, response.content), (404, self.archive(urls["private"][0]).content))
+
+        archive_owner = Client()
+        archive_owner.force_login(self.domain.owner)
+        for url in urls["held"]:
+            self.assertEqual(archive_owner.get(url, HTTP_HOST="archive.example").status_code, 200)
+        owner_response = archive_owner.get(urls["held"][0], HTTP_HOST="archive.example")
+        self.assertEqual(b"".join(owner_response.streaming_content), png)
+
     @override_settings(ALLOWED_HOSTS=["testserver", "archive.example", "feed.example"])
     def test_rss_emits_served_media_urls_with_the_public_origin_and_preserves_legacy_paths(self):
         self.domain.alt_domain = "http://feed.example/"

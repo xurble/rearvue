@@ -10,7 +10,7 @@ from django.http import FileResponse, Http404, HttpResponse, StreamingHttpRespon
 from django.views.decorators.http import require_GET, require_safe
 
 from rearvue.utils import _resolve_domain
-from rvsite.models import RVMedia
+from rvsite.models import RVItem, RVMedia
 
 from .capabilities import controlled_artifact_path, controlled_generated_media_path, controlled_media_path
 from .models import MCPJob
@@ -153,8 +153,10 @@ def archive_media(request, media_id, variant):
     media = RVMedia.objects.select_related("item").filter(pk=media_id, item__domain=domain).first()
     if media is None or not media.mcp_content_sha256:
         raise Http404
-    item = media.item
-    if (not item.public or item.mirror_state < 1) and request.user.pk != domain.owner_id:
+    # Non-owners see media only for items the public site would show (#156).
+    if request.user.pk != domain.owner_id and not (
+        RVItem.objects.publicly_visible().filter(pk=media.item_id, mirror_state__gte=1).exists()
+    ):
         raise Http404
     try:
         path = controlled_generated_media_path(media, getattr(media, field))
