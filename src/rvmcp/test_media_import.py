@@ -446,6 +446,37 @@ class MediaImportTransportTests(MCPTestMixin, TransactionTestCase):
         owner_response = archive_owner.get(urls["held"][0], HTTP_HOST="archive.example")
         self.assertEqual(b"".join(owner_response.streaming_content), png)
 
+    def test_begin_reports_completed_media_only_when_its_files_are_present(self):
+        item = self.call("create_item", item=self.payload())["item"]
+        png, blue = self.image(), self.image("blue")
+        media = self.upload(self.begin(item["id"], png, attachment_key="photo"), png)
+        (self.storage / RVMedia.objects.get(pk=media["id"]).thumbnail).unlink()
+
+        # The attachment key resumes as an upload that repairs the same media record.
+        repair = self.begin(item["id"], png, attachment_key="photo")
+        self.assertIsNotNone(repair["upload_id"])
+        self.assertIsNone(repair["media"])
+        repaired = self.upload(repair, png)
+        self.assertEqual((repaired["id"], repaired["revision"]), (media["id"], media["revision"] + 1))
+        self.assertEqual(self.begin(item["id"], png, attachment_key="photo")["media"], repaired)
+
+        replaced = self.upload(
+            self.begin(item["id"], blue, media_id=media["id"], expected_revision=repaired["revision"]), blue
+        )
+        (self.storage / RVMedia.objects.get(pk=media["id"]).original_media).unlink()
+        # Repeating the replacement reports the current revision instead of a completed result.
+        conflict = self.begin(
+            item["id"], blue, media_id=media["id"], expected_revision=repaired["revision"], error="media_incomplete"
+        )
+        self.assertEqual(
+            conflict["error"]["details"], {"media_id": media["id"], "current_revision": replaced["revision"]}
+        )
+        fixed = self.upload(
+            self.begin(item["id"], blue, media_id=media["id"], expected_revision=replaced["revision"]), blue
+        )
+        self.assertEqual(fixed["id"], media["id"])
+        self.assertTrue(self.finalize(item, [fixed])["item"]["mcp_media_completed"])
+
     @override_settings(ALLOWED_HOSTS=["testserver", "archive.example", "feed.example"])
     def test_rss_emits_served_media_urls_with_the_public_origin_and_preserves_legacy_paths(self):
         self.domain.alt_domain = "http://feed.example/"

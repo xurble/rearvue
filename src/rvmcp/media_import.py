@@ -80,18 +80,37 @@ def _upload_result(upload):
     }
 
 
+def _has_durable_files(media):
+    try:
+        _validate_durable_media(media)
+    except MCPServiceError:
+        return False
+    return True
+
+
 def _match_target(item, media_id, revision, attachment_key, sha256):
+    """Return ``(media, done)`` for an upload target, or raise if it can never commit.
+
+    ``done`` means the declared bytes are already stored with a usable original and
+    poster. Matching content with missing files is repaired by uploading again.
+    """
     media = item.rvmedia_set.select_for_update()
     if media_id is None:
         existing = media.filter(mcp_attachment_key=attachment_key).first()
         if existing and existing.mcp_content_sha256 != sha256:
             raise MCPServiceError("identity_conflict", "This attachment key already identifies different media content.")
-        return existing, bool(existing)
+        return existing, bool(existing) and _has_durable_files(existing)
     existing = media.filter(pk=media_id).first()
     if existing is None:
         raise MCPServiceError("not_found", "Media not found on this item.", path="media_id")
     if existing.revision == revision + 1 and existing.mcp_content_sha256 == sha256:
-        return existing, True
+        if _has_durable_files(existing):
+            return existing, True
+        raise MCPServiceError(
+            "media_incomplete",
+            "This replacement was stored, but its files are missing. Begin again with the current revision to repair it.",
+            details={"media_id": existing.id, "current_revision": existing.revision},
+        )
     if existing.revision != revision:
         raise MCPServiceError(
             "revision_conflict", "The media changed after the supplied revision.",
