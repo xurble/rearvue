@@ -90,7 +90,12 @@ def admin_index(request):
 
 
 MODERATION_PAGE_SIZE = 25
-MODERATION_STATUSES = ("unmoderated", "moderated", "all")
+MODERATION_STATUSES = (
+    ("unmoderated", "Unmoderated"),
+    ("held", "Held for moderation"),
+    ("moderated", "Moderated"),
+    ("all", "All"),
+)
 MODERATION_DECISIONS = {"public": True, "hidden": False}
 
 
@@ -109,7 +114,7 @@ def moderate(request):
             raise Http404("Unknown service")
 
     status = request.GET.get("status", "unmoderated")
-    if status not in MODERATION_STATUSES:
+    if status not in dict(MODERATION_STATUSES):
         status = "unmoderated"
 
     if request.method == "POST":
@@ -133,33 +138,71 @@ def moderate(request):
         messages.success(request, f"Saved {saved} post{'' if saved == 1 else 's'}.")
         return HttpResponseRedirect(request.get_full_path())
 
+    # Absent means on; the form sends same_day=0 (then 1 if checked), so the
+    # last value wins.
+    same_day = request.GET.getlist("same_day", ["1"])[-1] != "0"
+
     items = RVItem.objects.filter(domain=request.domain)
     if service is not None:
         items = items.filter(service=service)
     if status == "unmoderated":
         items = items.filter(moderated=False)
+    elif status == "held":
+        items = items.held_for_moderation()
     elif status == "moderated":
         items = items.filter(moderated=True)
-    items = (
-        items.select_related("service")
-        .prefetch_related("rvmedia_set", "rvlink_set")
-        .order_by("-datetime_created", "-id")
-    )
+    items = _with_moderation_details(items).order_by("-datetime_created", "-id")
 
     page_obj = Paginator(items, MODERATION_PAGE_SIZE).get_page(request.GET.get("page"))
 
     filter_query = request.GET.copy()
     filter_query.pop("page", None)
+    filter_query.pop("same_day", None)
+    if not same_day:
+        filter_query["same_day"] = "0"
 
     request.vals.update({
         "services": services,
         "service": service,
         "status": status,
         "statuses": MODERATION_STATUSES,
+        "same_day": same_day,
         "page_obj": page_obj,
         "filter_query": filter_query.urlencode(),
     })
+    if same_day:
+        request.vals["day_groups"] = _group_with_same_day_posts(request.domain, list(page_obj))
     return render(request, "rvadmin/moderate.html", request.vals)
+
+
+def _with_moderation_details(items):
+    return items.select_related("service").prefetch_related("rvmedia_set", "rvlink_set")
+
+
+def _group_with_same_day_posts(domain, page_items):
+    """Group a page of filtered posts by day, adding every other post from the
+    domain made on those days (any service or state) so cross-posted
+    duplicates can be spotted. Returns [(day, items)], newest day first."""
+    for item in page_items:
+        item.is_companion = False
+
+    days = {item.date_created for item in page_items}
+    companions = list(
+        _with_moderation_details(
+            RVItem.objects.filter(domain=domain, date_created__in=days)
+            .exclude(id__in=[item.id for item in page_items])
+        )
+    ) if days else []
+    for item in companions:
+        item.is_companion = True
+
+    by_day = {}
+    for item in page_items + companions:
+        by_day.setdefault(item.date_created, []).append(item)
+    return [
+        (day, sorted(by_day[day], key=lambda item: (item.datetime_created, item.id)))
+        for day in sorted(by_day, reverse=True)
+    ]
 
 
 @login_required

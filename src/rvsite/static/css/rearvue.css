@@ -346,8 +346,38 @@ a.carousel-control {
     position: relative;
 }
 
-.media-holder .carousel-inner > .item > img.carousel {
+.media-holder .carousel-inner > .item > img.carousel,
+.media-holder .carousel-inner > .item > video.carousel {
     min-width: 0;
+    max-width: 100%;
+}
+
+/* Bootstrap's prev/next areas run the full slide height and the indicators sit
+   along the bottom, which would swallow clicks on a video's play, scrubber and
+   volume controls. While a video slide is showing, shrink the prev/next areas
+   to a band around the arrows at mid-height (slides are centred vertically, so
+   this stays clear of the control bar whatever the video's aspect ratio) and
+   move the indicators to the top. */
+.media-holder .carousel:has(> .carousel-inner > .item.active > video[controls]) .carousel-control {
+    top: 50%;
+    bottom: auto;
+    height: 60px;
+    margin-top: -30px;
+}
+
+.media-holder .carousel:has(> .carousel-inner > .item.active > video[controls]) .carousel-indicators {
+    top: 10px;
+    bottom: auto;
+}
+
+/* The indicator list is an invisible strip much wider than its dots; let taps
+   between the dots reach the slide (and a video's own controls) beneath it. */
+.media-holder .carousel-indicators {
+    pointer-events: none;
+}
+
+.media-holder .carousel-indicators li {
+    pointer-events: auto;
 }
 
 /* The prev/next areas span the reserved height, so drop Bootstrap's shading

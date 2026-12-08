@@ -1,0 +1,45 @@
+            <div class="moderation-item{% if not item.public %} is-hidden{% endif %}{% if item.is_companion %} is-companion{% endif %}" id="item-{{ item.id }}">
+                {% if item.is_companion %}
+                    <span class="moderation-companion-label label label-default">Not in current filter</span>
+                {% endif %}
+                <h4 class="link"><a href="{% url 'show_item' year=item.date_created.year month=item.date_created.month day=item.date_created.day slug=item.get_slug %}" target="_blank">{{ item.display_title }}</a></h4>
+                <div class="moderation-meta">
+                    {{ item.service.name }} &middot; {{ item.date_created_display }}
+                    {% if item.remote_url %}&middot; <a href="{{ item.remote_url }}" target="_blank" rel="noopener">original</a>{% endif %}
+                    &middot; {% if item.moderated %}moderated{% else %}not moderated{% endif %},
+                    currently {% if item.public %}public{% else %}hidden{% endif %}
+                </div>
+
+                {% if item.caption %}
+                    <div class="body link"><p>{{ item.display_caption }}</p></div>
+                {% endif %}
+
+                <div class="moderation-media">
+                    {% for m in item.rvmedia_set.all %}
+                        {% if m.thumbnail %}
+                            <img src="{{ m.thumbnail_url }}" alt="" loading="lazy">
+                        {% elif m.media_type == 1 and m.primary_media %}
+                            <img src="{{ m.primary_media_url }}" alt="" loading="lazy">
+                        {% endif %}
+                    {% endfor %}
+                </div>
+
+                {% for l in item.rvlink_set.all %}
+                    <div class="link"><a href="{{ l.url }}" target="_blank" rel="noopener">{{ l.title|default:l.url }}</a></div>
+                {% endfor %}
+
+                {% comment %}
+                    Filtered posts are always submitted (pre-selected from their current
+                    state). A companion is pre-selected only once it has been moderated,
+                    so an untouched unmoderated companion sends no decision and is left alone.
+                {% endcomment %}
+                <div class="moderation-decision">
+                    {% if item.is_companion and not item.moderated %}
+                        <label><input type="radio" name="decision_{{ item.id }}" value="public"> Public</label>
+                        <label><input type="radio" name="decision_{{ item.id }}" value="hidden"> Hidden</label>
+                    {% else %}
+                        <label><input type="radio" name="decision_{{ item.id }}" value="public"{% if item.public %} checked{% endif %}> Public</label>
+                        <label><input type="radio" name="decision_{{ item.id }}" value="hidden"{% if not item.public %} checked{% endif %}> Hidden</label>
+                    {% endif %}
+                </div>
+            </div>

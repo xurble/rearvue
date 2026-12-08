@@ -10,45 +10,51 @@
 
                 {% if item.media_type > 0 %}
                     <div class="media-holder">
-                    {% if item.media_type == 1 %}
+                    {% with media=item.media_list %}
+                    {% if media|length > 1 %}
+                        {# Videos are played by hand, so a carousel holding one must not auto-advance away from it. #}
+                        <div id="carousel-{{item.id}}" class="carousel slide" data-ride="carousel"{% if item.has_video_media %} data-interval="false"{% endif %}>
+                          <!-- Indicators -->
+                          <ol class="carousel-indicators">
+                            {% for m in media %}
+                                <li data-target="#carousel-{{item.id}}" data-slide-to="{{m.idx}}" {% if m.idx == 0 %}class='active'{% endif %}></li>
+                            {% endfor %}
+                          </ol>
 
-                        {% if item.rvmedia_set.count > 1 %}
-                            <div id="carousel-example-generic" class="carousel slide" data-ride="carousel">
-                              <!-- Indicators -->
-                              <ol class="carousel-indicators">
-                                {% for m in item.media_list %}
-                                    <li data-target="#carousel-example-generic" data-slide-to="{{m.idx}}" {% if m.idx == 0 %}class='active'{% endif %}></li>
-                                {% endfor %}
-                              </ol>
+                          <!-- Wrapper for slides -->
+                          <div class="carousel-inner" role="listbox">
 
-                              <!-- Wrapper for slides -->
-                              <div class="carousel-inner" role="listbox">
+                            {% for m in media %}
+                                <div class="item {% if m.idx == 0 %}active{% endif %}">
+                                  {% if m.media_type == 2 %}
+                                    <video src="{{ m.original_media_url }}" class="carousel" controls playsinline preload="metadata"{% if m.thumbnail != "" %} poster="{{ m.thumbnail_url }}"{% endif %}></video>
+                                  {% elif m.media_type == 3 %}
+                                    <video src="{{ m.original_media_url }}" class="carousel" autoplay loop muted playsinline></video>
+                                  {% else %}
+                                    <img src="{{ m.primary_media_url }}" alt="{{item.title}}" class="carousel">
+                                  {% endif %}
+                                </div>
+                            {% endfor %}
+                          </div>
 
-                                {% for m in item.media_list %}
-                                    <div class="item {% if m.idx == 0 %}active{% endif %}">
-                                       <img src="{{ m.primary_media_url }}" alt="{{item.title}}" class="carousel">
-                                    </div>
-                                {% endfor %}
-                              </div>
-
-                              <!-- Controls -->
-                              <a class="left carousel-control" href="#carousel-example-generic" role="button" data-slide="prev">
-                                <span class="glyphicon glyphicon-chevron-left" aria-hidden="true"></span>
-                                <span class="sr-only">Previous</span>
-                              </a>
-                              <a class="right carousel-control" href="#carousel-example-generic" role="button" data-slide="next">
-                                <span class="glyphicon glyphicon-chevron-right" aria-hidden="true"></span>
-                                <span class="sr-only">Next</span>
-                              </a>
-                            </div>
-                        {% else %}
-                            <img src="{{ item.primary_media_url }}" alt="{{item.title}}" style="max-width:100%">
-                        {% endif %}
+                          <!-- Controls -->
+                          <a class="left carousel-control" href="#carousel-{{item.id}}" role="button" data-slide="prev">
+                            <span class="glyphicon glyphicon-chevron-left" aria-hidden="true"></span>
+                            <span class="sr-only">Previous</span>
+                          </a>
+                          <a class="right carousel-control" href="#carousel-{{item.id}}" role="button" data-slide="next">
+                            <span class="glyphicon glyphicon-chevron-right" aria-hidden="true"></span>
+                            <span class="sr-only">Next</span>
+                          </a>
+                        </div>
+                    {% elif item.media_type == 1 %}
+                        <img src="{{ item.primary_media_url }}" alt="{{item.title}}" style="max-width:100%">
                     {% elif item.media_type == 2 %}
                         <video src="{{ item.original_media_url }}" alt="{{item.title}}" style="max-width:100%" controls{% if item.thumbnail != "" %} poster="{{ item.thumbnail_url }}"{% endif %}></video>
                     {% elif item.media_type == 3 %}
                         <video src="{{ item.original_media_url }}" alt="{{item.title}}" style="max-width:100%" autoplay loop playsinline></video>
                     {% endif %}
+                    {% endwith %}
                 </div>
                 {% endif %}
 

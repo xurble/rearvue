@@ -9,6 +9,10 @@
     .moderation-meta { color: #888; font-size: 90%; margin-bottom: 6px; }
     .moderation-media img { max-height: 160px; max-width: 100%; margin: 0 6px 6px 0; }
     .moderation-decision label { margin-right: 16px; font-weight: normal; }
+    .moderation-same-day { font-weight: normal; }
+    .moderation-day { border-bottom: 2px solid #ccc; padding-bottom: 4px; margin-top: 24px; }
+    .moderation-item.is-companion { background: #f7f7f7; padding-left: 8px; }
+    .moderation-companion-label { display: inline-block; margin-bottom: 4px; }
     .moderation-save { position: sticky; bottom: 0; background: #fff; padding: 10px 0; border-top: 1px solid #ccc; }
 </style>
 {% endblock %}
@@ -26,10 +30,15 @@
             {% endfor %}
         </select>
         <select name="status" class="form-control" onchange="this.form.submit()">
-            {% for st in statuses %}
-                <option value="{{ st }}"{% if st == status %} selected{% endif %}>{{ st|capfirst }}</option>
+            {% for value, label in statuses %}
+                <option value="{{ value }}"{% if value == status %} selected{% endif %}>{{ label }}</option>
             {% endfor %}
         </select>
+        <input type="hidden" name="same_day" value="0">
+        <label class="moderation-same-day">
+            <input type="checkbox" name="same_day" value="1"{% if same_day %} checked{% endif %} onchange="this.form.submit()">
+            Show other posts from the same day
+        </label>
         <noscript><button type="submit" class="btn btn-default">Filter</button></noscript>
     </form>
 
@@ -39,44 +48,22 @@
     <form method="post">
         {% csrf_token %}
 
-        {% for item in page_obj %}
-            <div class="moderation-item{% if not item.public %} is-hidden{% endif %}" id="item-{{ item.id }}">
-                <h4 class="link"><a href="{% url 'show_item' year=item.date_created.year month=item.date_created.month day=item.date_created.day slug=item.get_slug %}" target="_blank">{{ item.display_title }}</a></h4>
-                <div class="moderation-meta">
-                    {{ item.service.name }} &middot; {{ item.date_created_display }}
-                    {% if item.remote_url %}&middot; <a href="{{ item.remote_url }}" target="_blank" rel="noopener">original</a>{% endif %}
-                    &middot; {% if item.moderated %}moderated{% else %}not moderated{% endif %},
-                    currently {% if item.public %}public{% else %}hidden{% endif %}
-                </div>
-
-                {% if item.caption %}
-                    <div class="body link"><p>{{ item.display_caption }}</p></div>
-                {% endif %}
-
-                <div class="moderation-media">
-                    {% for m in item.rvmedia_set.all %}
-                        {% if m.thumbnail %}
-                            <img src="{{ m.thumbnail_url }}" alt="" loading="lazy">
-                        {% elif m.media_type == 1 and m.primary_media %}
-                            <img src="{{ m.primary_media_url }}" alt="" loading="lazy">
-                        {% endif %}
-                    {% endfor %}
-                </div>
-
-                {% for l in item.rvlink_set.all %}
-                    <div class="link"><a href="{{ l.url }}" target="_blank" rel="noopener">{{ l.title|default:l.url }}</a></div>
+        {% if same_day %}
+            {% for day, day_items in day_groups %}
+                <h3 class="moderation-day">{{ day|date:"j F Y" }}</h3>
+                {% for item in day_items %}
+                    {% include "rvadmin/_moderation_item.html" %}
                 {% endfor %}
-
-                <div class="moderation-decision">
-                    <label><input type="radio" name="decision_{{ item.id }}" value="public"{% if item.public %} checked{% endif %}> Public</label>
-                    <label><input type="radio" name="decision_{{ item.id }}" value="hidden"{% if not item.public %} checked{% endif %}> Hidden</label>
-                </div>
-            </div>
-        {% endfor %}
+            {% endfor %}
+        {% else %}
+            {% for item in page_obj %}
+                {% include "rvadmin/_moderation_item.html" %}
+            {% endfor %}
+        {% endif %}
 
         <div class="moderation-save">
             <button type="submit" class="btn btn-primary">Save {{ page_obj.object_list|length }} post{{ page_obj.object_list|length|pluralize }}</button>
-            <span class="text-muted">&nbsp;Marks every post on this page as moderated.</span>
+            <span class="text-muted">&nbsp;Marks every post on this page as moderated{% if same_day %}, plus any other same-day post you set or that was already moderated{% endif %}.</span>
         </div>
     </form>
 
