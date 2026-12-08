@@ -220,6 +220,10 @@ class RVItem(RevisionedModel):
         return self.rvlink_set.filter(is_context=True)
 
     @property
+    def has_video_media(self):
+        return self.rvmedia_set.filter(media_type=2).exists()
+
+    @property
     def media_list(self):
         items = list(self.rvmedia_set.all())
         idx = 0

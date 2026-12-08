@@ -13,7 +13,9 @@ from django.template.loader import render_to_string
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 
 from rearvue.utils import admin_page, get_public_url, page, validate_public_http_url, write_media_content
-from rvsite.models import RVDomain, RVItem, RVLink, RVService
+from bs4 import BeautifulSoup
+
+from rvsite.models import RVDomain, RVItem, RVLink, RVMedia, RVService
 
 
 class PublicUrlTests(SimpleTestCase):
@@ -121,7 +123,7 @@ class HashedStaticFilesTests(SimpleTestCase):
             html = render_to_string("base.html", {"domain": SimpleNamespace(display_name="x")})
 
             static_urls = re.findall(r'(?:src|href)="(/static/[^"]+)"', html)
-            self.assertEqual(len(static_urls), 6, html)
+            self.assertEqual(len(static_urls), 7, html)
             for url in static_urls:
                 name = url.removeprefix("/static/")
                 self.assertRegex(name, r"\.[0-9a-f]{12}\.", f"not hashed: {url}")
@@ -240,3 +242,97 @@ class AccessDecoratorTests(TestCase):
         request.user = self.user
 
         self.assertEqual(decorated(request).status_code, 403)
+
+
+class ItemMediaRenderingTests(TestCase):
+    def setUp(self):
+        owner = get_user_model().objects.create_user(username="media-owner")
+        domain = RVDomain.objects.create(name="example.com", owner=owner)
+        service = RVService.objects.create(
+            name="Example photos",
+            domain=domain,
+            type=RVService.Type.INSTAGRAM,
+            last_checked=datetime(2026, 8, 30, tzinfo=UTC),
+        )
+        self.item = RVItem.objects.create(
+            service=service,
+            domain=domain,
+            item_id="carousel-item",
+            date_created=date(2026, 8, 30),
+            datetime_created=datetime(2026, 8, 30, 12, tzinfo=UTC),
+        )
+
+    def add_media(self, media_type, name):
+        return RVMedia.objects.create(
+            item=self.item,
+            media_type=media_type,
+            original_media=f"media/{name}_o",
+            primary_media=f"media/{name}_o",
+            thumbnail=f"media/{name}_t.jpg",
+        )
+
+    def render(self):
+        html = render_to_string("rvsite/item_detail.html", {"item": self.item})
+        return BeautifulSoup(html, "html.parser").select_one("div.media-holder")
+
+    def slides(self, holder):
+        return [slide.find(["img", "video"]) for slide in holder.select(".carousel-inner > .item")]
+
+    def test_carousel_videos_render_as_playable_video_with_sound(self):
+        self.add_media(1, "photo.jpg")
+        self.add_media(2, "clip.mp4")
+
+        holder = self.render()
+        image, video = self.slides(holder)
+
+        self.assertEqual(image.name, "img")
+        self.assertEqual(video.name, "video")
+        self.assertEqual(video["src"], "/media/clip.mp4_o")
+        self.assertEqual(video["poster"], "/media/clip.mp4_t.jpg")
+        self.assertTrue(video.has_attr("controls"))
+        self.assertFalse(video.has_attr("muted"))
+        self.assertFalse(holder.select("img[src$='.mp4_o']"))
+
+    def test_carousel_led_by_video_shows_every_slide(self):
+        self.add_media(2, "clip.mp4")
+        self.add_media(1, "photo.jpg")
+
+        slides = self.slides(self.render())
+
+        self.assertEqual([slide.name for slide in slides], ["video", "img"])
+
+    def test_carousel_with_video_does_not_auto_advance(self):
+        self.add_media(1, "photo.jpg")
+        self.add_media(2, "clip.mp4")
+
+        carousel = self.render().select_one(".carousel")
+
+        self.assertEqual(carousel["data-interval"], "false")
+
+    def test_image_only_carousel_keeps_auto_advance(self):
+        self.add_media(1, "one.jpg")
+        self.add_media(1, "two.jpg")
+
+        carousel = self.render().select_one(".carousel")
+
+        self.assertFalse(carousel.has_attr("data-interval"))
+
+    def test_carousel_controls_target_their_own_item(self):
+        self.add_media(1, "one.jpg")
+        self.add_media(1, "two.jpg")
+
+        holder = self.render()
+        carousel_id = f"carousel-{self.item.id}"
+
+        self.assertEqual(holder.select_one(".carousel")["id"], carousel_id)
+        targets = {a["href"] for a in holder.select("a.carousel-control")}
+        targets |= {li["data-target"] for li in holder.select(".carousel-indicators li")}
+        self.assertEqual(targets, {f"#{carousel_id}"})
+
+    def test_single_video_is_not_a_carousel(self):
+        self.add_media(2, "clip.mp4")
+
+        holder = self.render()
+
+        self.assertIsNone(holder.select_one(".carousel"))
+        self.assertTrue(holder.select_one("video").has_attr("controls"))
