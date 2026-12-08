@@ -28,7 +28,7 @@ from rvservices.twitter_service import (
     import_archive,
     mirror_twitter,
 )
-from rvsite.models import RVDomain, RVItem, RVMedia, RVService
+from rvsite.models import RVDomain, RVItem, RVLink, RVMedia, RVService
 
 
 class ServiceFailureLoggingTests(TestCase):
@@ -109,9 +109,9 @@ class ServiceFailureLoggingTests(TestCase):
         "rvservices.twitter_service.utils.final_destination",
         return_value="https://x.com/someone/status/1319463552722358273",
     )
-    @patch("rvservices.twitter_service.utils.make_link")
+    @patch("rvservices.twitter_service.utils.preview_link")
     def test_quote_tweet_tco_link_is_resolved_and_skipped(
-        self, make_link, final_destination
+        self, preview_link, final_destination
     ):
         service = self.create_service("twitter")
         item = self.create_item(
@@ -128,13 +128,16 @@ class ServiceFailureLoggingTests(TestCase):
         item.refresh_from_db()
         self.assertEqual(result, OperationResult(processed=1))
         final_destination.assert_called_once_with("https://t.co/5omGmNSusb")
-        make_link.assert_not_called()
+        preview_link.assert_not_called()
         self.assertEqual(item.mirror_state, 2)
 
     @patch("rvservices.twitter_service.utils.final_destination")
-    @patch("rvservices.twitter_service.utils.make_link", return_value=(True, ""))
+    @patch(
+        "rvservices.twitter_service.utils.preview_link",
+        side_effect=lambda url, item: (RVLink(url=url, item=item), ""),
+    )
     def test_tweet_links_on_x_and_twitter_are_skipped_without_resolving(
-        self, make_link, final_destination
+        self, preview_link, final_destination
     ):
         service = self.create_service("twitter")
         item = self.create_item(
@@ -158,7 +161,11 @@ class ServiceFailureLoggingTests(TestCase):
         item.refresh_from_db()
         self.assertEqual(result, OperationResult(processed=1))
         final_destination.assert_not_called()
-        make_link.assert_called_once_with("https://example.com/article", item)
+        preview_link.assert_called_once_with("https://example.com/article", item)
+        self.assertEqual(
+            list(item.rvlink_set.values_list("url", flat=True)),
+            ["https://example.com/article"],
+        )
         self.assertEqual(item.mirror_state, 2)
 
     @patch(
@@ -166,11 +173,11 @@ class ServiceFailureLoggingTests(TestCase):
         side_effect=lambda url: url,
     )
     @patch(
-        "rvservices.twitter_service.utils.make_link",
-        return_value=(True, ""),
+        "rvservices.twitter_service.utils.preview_link",
+        side_effect=lambda url, item: (RVLink(url=url, item=item), ""),
     )
     def test_archive_url_discovery_stops_at_html_delimiters(
-        self, make_link, final_destination
+        self, preview_link, final_destination
     ):
         service = self.create_service("twitter")
         item = self.create_item(
@@ -185,7 +192,7 @@ class ServiceFailureLoggingTests(TestCase):
         item.refresh_from_db()
         self.assertEqual(result, OperationResult(processed=1))
         final_destination.assert_called_once_with("https://example.com/path")
-        make_link.assert_called_once_with("https://example.com/path", item)
+        preview_link.assert_called_once_with("https://example.com/path", item)
         self.assertEqual(
             item.caption,
             'Visit <a href="https://example.com/path">example.com/path</a><br>after',
@@ -291,7 +298,9 @@ class ServiceFailureLoggingTests(TestCase):
             override_settings(DATA_STORE=data_store),
             self.assertLogs("rvservices.twitter_service", level="ERROR") as logs,
         ):
-            result = mirror_twitter(specific_item=item)
+            # Staged files are removed once the staged rows' deletion commits.
+            with self.captureOnCommitCallbacks(execute=True):
+                result = mirror_twitter(specific_item=item)
             remaining_files = [path for path in Path(data_store).rglob("*") if path.is_file()]
 
         item.refresh_from_db()

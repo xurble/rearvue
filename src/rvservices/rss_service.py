@@ -12,11 +12,13 @@ from rearvue import utils
 from rvservices.results import (
     OPERATIONAL_EXCEPTIONS,
     OperationResult,
+    claim_provider_item,
     complete_media_replacement,
     fail_media_replacement,
     locked_provider_item,
     log_safe_exception,
-    snapshot_media_ids,
+    provider_media_pass,
+    publish_provider_item,
 )
 from rvsite.captions import sanitize_caption_html
 from rvsite.models import RVItem, RVLink, RVMedia, RVService
@@ -128,10 +130,10 @@ def mirror_rss(specific_item=None):
 
     result = OperationResult()
     for candidate in queue:
-        with locked_provider_item(candidate, protect_imported_media=True) as item:
-            if item is None:
+        with provider_media_pass(candidate) as claim:
+            if claim is None:
                 continue
-            previous_media_ids = snapshot_media_ids(item)
+            item = claim.item
             try:
                 post = Post.objects.get(id=int(item.raw_data))
 
@@ -140,10 +142,10 @@ def mirror_rss(specific_item=None):
                         continue
                     _mirror_rss_enclosure(item, enclosure)
 
-                complete_media_replacement(item, previous_media_ids)
-                result += OperationResult(processed=1)
+                if complete_media_replacement(claim):
+                    result += OperationResult(processed=1)
             except OPERATIONAL_EXCEPTIONS as exc:
-                fail_media_replacement(item, previous_media_ids)
+                fail_media_replacement(claim)
                 log_safe_exception(
                     logger,
                     "RSS mirror failed service_id=%s item_id=%s",
@@ -200,25 +202,31 @@ def find_rss_links(specific_item=None):
 
     result = OperationResult()
     for candidate in queue:
-        with locked_provider_item(candidate) as item:
-            if item is None:
-                continue
-            try:
-                last_link = _find_last_rss_link(item.caption)
-                if last_link:
-                    _update_rss_link(item, last_link)
-                item.mirror_state = 2
-                item.save(update_fields=["mirror_state"])
-                result += OperationResult(processed=1)
-            except OPERATIONAL_EXCEPTIONS as exc:
-                log_safe_exception(
-                    logger,
-                    "RSS link discovery failed service_id=%s item_id=%s",
-                    item.service_id,
-                    item.id,
-                    exc=exc,
-                )
-                result += OperationResult(failed=1)
+        # Fetch the preview without a transaction, then publish only if the item is unchanged.
+        item, claim = claim_provider_item(candidate)
+        if item is None:
+            continue
+        try:
+            last_link = _find_last_rss_link(item.caption)
+            link = _preview_rss_link(item, last_link) if last_link else None
+            with publish_provider_item(claim) as current:
+                if current is None:
+                    continue
+                if link is not None:
+                    link.item = current
+                    link.save()
+                current.mirror_state = 2
+                current.save(update_fields=["mirror_state"])
+            result += OperationResult(processed=1)
+        except OPERATIONAL_EXCEPTIONS as exc:
+            log_safe_exception(
+                logger,
+                "RSS link discovery failed service_id=%s item_id=%s",
+                item.service_id,
+                item.id,
+                exc=exc,
+            )
+            result += OperationResult(failed=1)
     return result
 
 
@@ -236,7 +244,8 @@ def _find_last_rss_link(caption):
     return last_link
 
 
-def _update_rss_link(item, url):
+def _preview_rss_link(item, url):
+    """Return the unsaved link for ``url`` with its preview, or ``None`` when access is denied."""
     link = item.rvlink_set.filter(url=url).first()
     if link is None:
         link = RVLink(url=url, item=item)
@@ -254,9 +263,9 @@ def _update_rss_link(item, url):
             preview.image = ""
 
     if preview.title == "Access denied":
-        return
+        return None
 
     link.title = preview.title or ""
     link.image = preview.image or ""
     link.description = preview.description or ""
-    link.save()
+    return link

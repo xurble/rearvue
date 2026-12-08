@@ -10,11 +10,13 @@ from rearvue import utils
 from rvservices.results import (
     OPERATIONAL_EXCEPTIONS,
     OperationResult,
+    claim_provider_item,
     complete_media_replacement,
     fail_media_replacement,
     locked_provider_item,
     log_safe_exception,
-    snapshot_media_ids,
+    provider_media_pass,
+    publish_provider_item,
 )
 from rvsite.captions import sanitize_caption_html
 from rvsite.models import RVItem, RVMedia
@@ -139,42 +141,53 @@ def find_twitter_links(specific_item=None):
 
     result = OperationResult()
     for candidate in queue:
-        with locked_provider_item(candidate) as item:
-            if item is None:
-                continue
-            try:
-                tweet = json.loads(item.raw_data)
-                urls = tweet["entities"].get("urls", [])
-                if not urls:
-                    urls = _discover_archive_urls(item, tweet)
+        # Resolve and preview links without a transaction, then publish only if the item
+        # is unchanged, so a concurrent MCP edit is never overwritten.
+        item, claim = claim_provider_item(candidate)
+        if item is None:
+            continue
+        try:
+            tweet = json.loads(item.raw_data)
+            urls = tweet["entities"].get("urls", [])
+            if not urls:
+                urls = _discover_archive_urls(item, tweet)
 
-                item.rvlink_set.filter(is_context=False).delete()
-                for url in urls:
-                    expanded_url = url["expanded_url"]
-                    # Archives often leave quote-tweet links as unexpanded t.co
-                    # URLs; resolve them so the tweet check below sees the target.
-                    if _hostname(expanded_url) == "t.co":
-                        expanded_url = utils.final_destination(expanded_url)
-                    # Links to other tweets are quotes, not previewable pages
-                    # (twitter.com/x.com don't serve previews to crawlers).
-                    if _is_tweet_host(_hostname(expanded_url)):
-                        continue
-                    linked, _message = utils.make_link(expanded_url, item)
-                    if not linked:
-                        raise RuntimeError("Twitter link preview failed")
+            links = []
+            for url in urls:
+                expanded_url = url["expanded_url"]
+                # Archives often leave quote-tweet links as unexpanded t.co
+                # URLs; resolve them so the tweet check below sees the target.
+                if _hostname(expanded_url) == "t.co":
+                    expanded_url = utils.final_destination(expanded_url)
+                # Links to other tweets are quotes, not previewable pages
+                # (twitter.com/x.com don't serve previews to crawlers).
+                if _is_tweet_host(_hostname(expanded_url)):
+                    continue
+                link, _message = utils.preview_link(expanded_url, item)
+                if link is None:
+                    raise RuntimeError("Twitter link preview failed")
+                links.append(link)
 
-                item.mirror_state = 2
-                item.save(update_fields=["caption", "mirror_state"])
-                result += OperationResult(processed=1)
-            except OPERATIONAL_EXCEPTIONS as exc:
-                log_safe_exception(
-                    logger,
-                    "Twitter link discovery failed service_id=%s item_id=%s",
-                    item.service_id,
-                    item.id,
-                    exc=exc,
-                )
-                result += OperationResult(failed=1)
+            with publish_provider_item(claim) as current:
+                if current is None:
+                    continue
+                current.rvlink_set.filter(is_context=False).delete()
+                for link in links:
+                    link.item = current
+                    link.save()
+                current.caption = item.caption
+                current.mirror_state = 2
+                current.save(update_fields=["caption", "mirror_state"])
+            result += OperationResult(processed=1)
+        except OPERATIONAL_EXCEPTIONS as exc:
+            log_safe_exception(
+                logger,
+                "Twitter link discovery failed service_id=%s item_id=%s",
+                item.service_id,
+                item.id,
+                exc=exc,
+            )
+            result += OperationResult(failed=1)
     return result
 
 
@@ -217,10 +230,10 @@ def mirror_twitter(specific_item=None):
 
     result = OperationResult()
     for candidate in queue:
-        with locked_provider_item(candidate, protect_imported_media=True) as item:
-            if item is None:
+        with provider_media_pass(candidate) as claim:
+            if claim is None:
                 continue
-            previous_media_ids = snapshot_media_ids(item)
+            item = claim.item
             try:
                 tweet = json.loads(item.raw_data)
                 entities = tweet.get("extended_entities") or tweet.get("entities") or {}
@@ -229,17 +242,17 @@ def mirror_twitter(specific_item=None):
                     # Queued for mirroring but the payload carries no media: there is
                     # nothing to fetch. Advance the item without touching any media
                     # it already has, rather than failing on every run.
-                    complete_media_replacement(item, [])
-                    result += OperationResult(processed=1)
+                    if complete_media_replacement(claim, replace_existing=False):
+                        result += OperationResult(processed=1)
                     continue
 
                 for media_data in media_items:
                     _mirror_twitter_media(item, media_data)
 
-                complete_media_replacement(item, previous_media_ids)
-                result += OperationResult(processed=1)
+                if complete_media_replacement(claim):
+                    result += OperationResult(processed=1)
             except OPERATIONAL_EXCEPTIONS as exc:
-                fail_media_replacement(item, previous_media_ids)
+                fail_media_replacement(claim)
                 log_safe_exception(
                     logger,
                     "Twitter mirror failed service_id=%s item_id=%s",

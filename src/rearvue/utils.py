@@ -355,15 +355,19 @@ def get_extension(from_url):
     return path.rsplit(".", 1)[-1]
 
 
-def make_link(link_url, item, is_context=False):
+def preview_link(link_url, item, is_context=False):
+    """Resolve ``link_url`` and fetch its preview without saving.
+
+    Returns ``(link, message)`` with an unsaved ``RVLink``, or ``(None, reason)``.
+    """
 
     try:
         if not validate_public_http_url(link_url):
-            return (False, "URL scheme or host is not allowed")
+            return (None, "URL scheme or host is not allowed")
 
         dest = final_destination(link_url)
         if not validate_public_http_url(dest):
-            return (False, "Redirect led to a URL that is not allowed")
+            return (None, "Redirect led to a URL that is not allowed")
 
         link = RVLink()
         link.url = dest
@@ -394,12 +398,22 @@ def make_link(link_url, item, is_context=False):
             if link.description is None:
                 link.description = ""
 
-            link.save()
-            return (True, "👍")
+            return (link, "👍")
         else:
-            return (False, "Access Denied")
+            return (None, "Access Denied")
+    except Exception as ex:
+        return (None, str(ex))
+
+
+def make_link(link_url, item, is_context=False):
+    link, message = preview_link(link_url, item, is_context=is_context)
+    if link is None:
+        return (False, message)
+    try:
+        link.save()
     except Exception as ex:
         return (False, str(ex))
+    return (True, message)
 
 
 def final_destination(url):

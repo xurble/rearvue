@@ -5,29 +5,35 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 from datetime import timedelta
 from itertools import count
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import skipUnless
 from unittest.mock import patch
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 from django.conf import settings
+from django.db import DatabaseError, connection, transaction
 from django.test import Client, TransactionTestCase, override_settings
 from django.utils import timezone
 from PIL import Image
 from starlette.testclient import TestClient
 
 from rvservices.flickr_service import _upsert_flickr_item
+from rvservices.results import OperationResult, fail_media_replacement, provider_media_pass
 from rvservices.rss_service import mirror_rss
+from rvservices.twitter_service import find_twitter_links, mirror_twitter
 from rvsite.management.commands.update_content import Command as UpdateContent
-from rvsite.models import RVItem, RVMedia, RVService
+from rvsite.models import RVDomain, RVItem, RVLink, RVMedia, RVService
 
+from .capabilities import update_media as replace_media
 from .jobs import run_one_job
 from .media_import import purge_expired_media_uploads
 from .models import MCPClient, MCPMediaChunk, MCPMediaUpload
-from .services import create_item
+from .services import create_item, update_item
 from .tests import MCPTestMixin
 
 
@@ -463,3 +469,150 @@ class MediaImportTransportTests(MCPTestMixin, TransactionTestCase):
         self.assertEqual(urls, {original_url, "http://feed.example/media/archive.example/legacy.jpg"})
         endpoint = urlsplit(original_url)
         self.assertEqual(self.archive(endpoint.path, host=endpoint.netloc).content, png)
+
+
+class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
+    """Provider passes hold no transaction during network I/O but still yield to MCP."""
+
+    def setUp(self):
+        super().setUp()
+        self.storage = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(override_settings(DATA_STORE=self.storage, MCP_GENERATED_ROOT=self.storage / "managed"))
+        self.png = MediaImportTransportTests.image()
+        tweet = {"entities": {"media": [{"type": "photo", "media_url_https": "https://cdn.example/photo.jpg"}]}}
+        self.item = create_item(self.client, self.payload("tweet-1", raw_data=tweet))
+
+    def provider_files(self):
+        return sorted(path for path in (self.storage / "media").rglob("*") if path.is_file())
+
+    def during_fetch(self, *writes):
+        """Return a fake fetch whose first call runs ``writes`` in another thread and waits."""
+        outcomes = []
+
+        def worker():
+            try:
+                for write in writes:
+                    write()
+                    outcomes.append("ok")
+            except Exception as exc:  # noqa: BLE001 - the outcome is the assertion.
+                outcomes.append(f"{type(exc).__name__}: {exc}")
+            finally:
+                connection.close()
+
+        calls = count()
+
+        def fetch(*_args, **_kwargs):
+            if next(calls) == 0:
+                thread = threading.Thread(target=worker)
+                thread.start()
+                thread.join(timeout=30)
+                self.assertFalse(thread.is_alive())
+            return SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+
+        return fetch, outcomes
+
+    def unrelated_write(self):
+        RVDomain.objects.filter(pk=self.other_domain.pk).update(display_name="written during a provider fetch")
+
+    def test_mcp_replacement_during_a_provider_download_is_kept(self):
+        previous = RVMedia.objects.create(item=self.item, media_type=1, original_media="media/legacy/previous.jpg")
+
+        def replace_previous():
+            replace_media(self.client, previous.id, {
+                "expected_revision": previous.revision,
+                "content_base64": base64.b64encode(self.png).decode(),
+            })
+
+        fetch, outcomes = self.during_fetch(self.unrelated_write, replace_previous)
+        with patch("rvservices.twitter_service.utils.get_public_url", side_effect=fetch):
+            result = mirror_twitter(specific_item=self.item)
+
+        self.assertEqual(outcomes, ["ok", "ok"])
+        self.assertEqual(result, OperationResult())
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.mirror_state, 0)
+        media = RVMedia.objects.get(item=self.item)
+        self.assertEqual(media.pk, previous.pk)
+        self.assertTrue(media.mcp_content_sha256)
+        self.assertEqual(self.provider_files(), [])
+
+    def test_a_concurrent_provider_pass_keeps_the_media_it_published(self):
+        def concurrent_pass():
+            result = mirror_twitter(specific_item=RVItem.objects.get(pk=self.item.pk))
+            if result != OperationResult(processed=1):
+                raise AssertionError(result)
+
+        fetch, outcomes = self.during_fetch(self.unrelated_write, concurrent_pass)
+        with (
+            patch("rvservices.twitter_service.utils.get_public_url", side_effect=fetch),
+            self.assertLogs("rvservices.twitter_service", level="ERROR"),
+        ):
+            # The concurrent pass published over this pass's staged row, so this one fails
+            # without touching what the other pass published.
+            result = mirror_twitter(specific_item=self.item)
+
+        self.assertEqual(outcomes, ["ok", "ok"])
+        self.assertEqual(result, OperationResult(failed=1))
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.mirror_state, 1)
+        published = RVMedia.objects.get(item=self.item)
+        self.assertEqual(
+            self.provider_files(),
+            sorted(self.storage / path for path in (published.original_media, published.thumbnail)),
+        )
+
+    def test_link_discovery_keeps_an_mcp_edit_made_during_its_preview(self):
+        RVItem.objects.filter(pk=self.item.pk).update(
+            mirror_state=1, raw_data='{"entities": {"urls": [{"expanded_url": "https://example.com/a"}]}}'
+        )
+        self.item.refresh_from_db()
+
+        def edit_caption():
+            update_item(self.client, self.item.id, {"expected_revision": self.item.revision, "caption": "edited"})
+
+        fetch, outcomes = self.during_fetch(self.unrelated_write, edit_caption)
+
+        def preview(url, item):
+            fetch()
+            return RVLink(url=url, item=item), ""
+
+        with patch("rvservices.twitter_service.utils.preview_link", side_effect=preview):
+            self.assertEqual(find_twitter_links(specific_item=self.item), OperationResult())
+            self.assertEqual(outcomes, ["ok", "ok"])
+            self.item.refresh_from_db()
+            self.assertEqual((self.item.caption, self.item.mirror_state), ("edited", 1))
+            self.assertFalse(self.item.rvlink_set.exists())
+
+            self.assertEqual(find_twitter_links(specific_item=self.item), OperationResult(processed=1))
+        self.item.refresh_from_db()
+        self.assertEqual((self.item.caption, self.item.mirror_state), ("edited", 2))
+        self.assertEqual(list(self.item.rvlink_set.values_list("url", flat=True)), ["https://example.com/a"])
+
+    def test_a_database_error_after_staging_removes_the_staged_rows_and_files(self):
+        def failing_decode(*_args, **_kwargs):
+            # Django marks an enclosing transaction for rollback when a query fails inside it.
+            if connection.in_atomic_block:
+                transaction.set_rollback(True)
+            raise DatabaseError("disk I/O error")
+
+        response = SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+        with (
+            patch("rvservices.twitter_service.utils.get_public_url", return_value=response),
+            patch("rvservices.twitter_service.Image.open", side_effect=failing_decode),
+        ):
+            self.assertEqual(mirror_twitter(specific_item=self.item), OperationResult(failed=1))
+
+        self.assertFalse(RVMedia.objects.filter(item=self.item).exists())
+        self.assertEqual(self.provider_files(), [])
+
+    def test_staged_files_are_removed_when_a_caller_transaction_rolls_back(self):
+        with transaction.atomic():
+            with provider_media_pass(self.item) as claim:
+                staged = RVMedia.objects.create(item=self.item, original_media="media/staged/original.jpg")
+                path = self.storage / staged.original_media
+                path.parent.mkdir(parents=True)
+                path.write_bytes(self.png)
+                transaction.set_rollback(True)
+                fail_media_replacement(claim)
+        self.assertFalse(path.exists())
+        self.assertFalse(RVMedia.objects.filter(pk=staged.pk).exists())

@@ -25,11 +25,13 @@ from rearvue import utils
 from rvservices.results import (
     OPERATIONAL_EXCEPTIONS,
     OperationResult,
+    claim_provider_item,
     complete_media_replacement,
     fail_media_replacement,
     locked_provider_item,
     log_safe_exception,
-    snapshot_media_ids,
+    provider_media_pass,
+    publish_provider_item,
 )
 from rvsite.models import RVItem, RVMedia, RVService
 
@@ -296,10 +298,10 @@ def mirror_instagram(specific_item=None):
 
     result = OperationResult()
     for candidate in queue:
-        with locked_provider_item(candidate, protect_imported_media=True) as item:
-            if item is None:
+        with provider_media_pass(candidate) as claim:
+            if claim is None:
                 continue
-            previous_media_ids = snapshot_media_ids(item)
+            item = claim.item
             try:
                 logger.info(
                     "Mirroring Instagram service_id=%s item_id=%s",
@@ -363,11 +365,11 @@ def mirror_instagram(specific_item=None):
 
                 if not item.rvmedia_set.exists():
                     raise ValueError("Instagram item produced no mirrored media")
-                complete_media_replacement(item, previous_media_ids)
-                result += OperationResult(processed=1)
+                if complete_media_replacement(claim):
+                    result += OperationResult(processed=1)
 
             except OPERATIONAL_EXCEPTIONS as exc:
-                fail_media_replacement(item, previous_media_ids)
+                fail_media_replacement(claim)
                 log_safe_exception(
                     logger,
                     "Instagram mirror failed service_id=%s item_id=%s",
@@ -396,13 +398,13 @@ def fix_instagram_item(itemid):
     if not svc.credentials.get("access_token"):
         return (False, "Instagram service has no access token")
 
-    with locked_provider_item(dbitem, protect_imported_media=True) as current:
-        if current is None:
-            return (True, "Imported media is already managed by RearVue MCP")
-        return _repair_instagram_item(current, svc)
+    current, claim = claim_provider_item(dbitem, protect_imported_media=True)
+    if current is None:
+        return (True, "Imported media is already managed by RearVue MCP")
+    return _repair_instagram_item(current, svc, claim)
 
 
-def _repair_instagram_item(dbitem, svc):
+def _repair_instagram_item(dbitem, svc, claim):
     try:
         maybe_refresh_service_token(svc)
         svc.refresh_from_db()
@@ -415,18 +417,21 @@ def _repair_instagram_item(dbitem, svc):
         media = fetch_media_object(svc.credentials["access_token"], str(media_id))
         post_data = map_graph_media_to_raw_data(media)
 
-        cap = post_data.get("caption") or ""
-        dbitem.title = (cap[:512]) if cap else ""
-        dbitem.datetime_created = parse_graph_timestamp(
-            post_data.get("timestamp") or ""
-        )
-        dbitem.date_created = dbitem.datetime_created.date()
-        dbitem.remote_url = (post_data.get("permalink") or "")[:512]
-        dbitem.raw_data = json.dumps(post_data)
-        dbitem.mirror_state = 0
-        dbitem.save()
+        created_at = parse_graph_timestamp(post_data.get("timestamp") or "")
+        # The Graph fetch ran without a lock; write only if MCP left the item alone meanwhile.
+        with publish_provider_item(claim) as current:
+            if current is None:
+                return (False, "The item changed during the Instagram update; try again")
+            cap = post_data.get("caption") or ""
+            current.title = (cap[:512]) if cap else ""
+            current.datetime_created = created_at
+            current.date_created = current.datetime_created.date()
+            current.remote_url = (post_data.get("permalink") or "")[:512]
+            current.raw_data = json.dumps(post_data)
+            current.mirror_state = 0
+            current.save()
 
-        result = mirror_instagram(specific_item=dbitem)
+        result = mirror_instagram(specific_item=current)
         if result.failed:
             return (False, "Instagram item mirror failed; see operational logs")
         return (True, "Item updated successfully!")
@@ -479,25 +484,27 @@ def sync_instagram_service(service: RVService) -> OperationResult:
                     "datetime_created": created_at,
                 },
             )
-            with locked_provider_item(item) as item:
-                if item is None:
-                    continue
-                cap = post_data.get("caption") or ""
-                if cap:
-                    item.title = cap[:512]
-                else:
-                    item.title = ""
+            with locked_provider_item(item) as current:
+                if current is not None:
+                    cap = post_data.get("caption") or ""
+                    if cap:
+                        current.title = cap[:512]
+                    else:
+                        current.title = ""
 
-                item.datetime_created = created_at
-                item.date_created = item.datetime_created.date()
-                item.remote_url = (post_data.get("permalink") or "")[:512]
-                item.raw_data = json.dumps(post_data)
-                item.save()
+                    current.datetime_created = created_at
+                    current.date_created = current.datetime_created.date()
+                    current.remote_url = (post_data.get("permalink") or "")[:512]
+                    current.raw_data = json.dumps(post_data)
+                    current.save()
+            if current is None:
+                continue
 
-                item_result = OperationResult(processed=1)
-                if item.mirror_state == 0:
-                    item_result += mirror_instagram(specific_item=item)
-                result += item_result
+            # Mirror after the ingest lock is released: it downloads from Instagram.
+            item_result = OperationResult(processed=1)
+            if current.mirror_state == 0:
+                item_result += mirror_instagram(specific_item=current)
+            result += item_result
         except OPERATIONAL_EXCEPTIONS as exc:
             log_safe_exception(
                 logger,
