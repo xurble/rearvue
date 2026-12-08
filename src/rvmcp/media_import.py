@@ -9,7 +9,10 @@ from django.db import transaction
 from django.utils import timezone
 from PIL import Image
 
+from rvsite.models import RVItem
+
 from .capabilities import (
+    _delete_controlled_path,
     _inspect_media,
     controlled_generated_media_path,
     controlled_media_path,
@@ -119,8 +122,39 @@ def _match_target(item, media_id, revision, attachment_key, sha256):
     return existing, False
 
 
-@transaction.atomic
+def _release_uncommittable_uploads(client):
+    """Delete this client's active uploads whose declared target can never commit.
+
+    A client that lost an upload ID after the target media changed would otherwise keep a
+    quota slot until expiry. Runs in its own transaction, so the release survives a begin
+    that then fails for the same reason.
+    """
+    with transaction.atomic():
+        client = _lock_client(client)
+        for upload in MCPMediaUpload.objects.filter(client=client, response__isnull=True).order_by("pk"):
+            item = RVItem.objects.select_for_update().filter(pk=upload.item_id).first()
+            if item is None:
+                continue
+            try:
+                _match_target(
+                    item, upload.target_media_id, upload.expected_revision,
+                    upload.attachment_key or None, upload.sha256,
+                )
+            except MCPServiceError as error:
+                if not error.retryable:
+                    upload.delete()
+
+
 def begin_media_upload(client, item_id, size, sha256, *, attachment_key=None, media_id=None, expected_revision=None):
+    _release_uncommittable_uploads(client)
+    return _begin_media_upload(
+        client, item_id, size, sha256,
+        attachment_key=attachment_key, media_id=media_id, expected_revision=expected_revision,
+    )
+
+
+@transaction.atomic
+def _begin_media_upload(client, item_id, size, sha256, *, attachment_key=None, media_id=None, expected_revision=None):
     chunk_size = maximum_media_chunk_bytes()
     if size < 1 or size > settings.MCP_MAX_MEDIA_BYTES or chunk_size < 1:
         raise MCPServiceError("limit_exceeded", "The declared upload size is outside the supported range.", path="size")
@@ -231,10 +265,20 @@ def commit_media_upload(client, upload_id):
             return _reject_media_upload(upload, item, error)
 
         if not done:
-            kind = _inspect_media(content)
-            if media is None:
-                media = item.rvmedia_set.create(mcp_attachment_key=upload.attachment_key)
-            store_media(media, content, kind, paths, sha256=upload.sha256)
+            try:
+                with transaction.atomic():
+                    kind = _inspect_media(content)
+                    if media is None:
+                        media = item.rvmedia_set.create(mcp_attachment_key=upload.attachment_key)
+                    store_media(media, content, kind, paths, sha256=upload.sha256)
+            except MCPServiceError as error:
+                if error.retryable:
+                    raise
+                # The same bytes can never be stored, so release the quota slot and any files.
+                for path in paths:
+                    _delete_controlled_path(path)
+                paths.clear()
+                return _reject_media_upload(upload, item, error)
         upload.response = serialize_media(media)
         upload.save(update_fields=["response"])
         upload.chunks.all().delete()

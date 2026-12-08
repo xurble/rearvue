@@ -446,6 +446,19 @@ class MediaImportTransportTests(MCPTestMixin, TransactionTestCase):
         owner_response = archive_owner.get(urls["held"][0], HTTP_HOST="archive.example")
         self.assertEqual(b"".join(owner_response.streaming_content), png)
 
+    @staticmethod
+    def fake_mp4():
+        # Passes the MP4 signature check; FFmpeg is mocked, so the payload is never decoded.
+        return struct.pack(">I4s", 16, b"ftyp") + b"isom\0\0\0\0" + struct.pack(">I4s", 8, b"mdat")
+
+    def generated_files(self):
+        return sorted(path for path in (self.storage / "managed").rglob("*") if path.is_file())
+
+    def staged(self, item_id, content, **target):
+        upload = self.begin(item_id, content, **target)
+        self.append(upload, 0, content)
+        return upload
+
     def test_begin_reports_completed_media_only_when_its_files_are_present(self):
         item = self.call("create_item", item=self.payload())["item"]
         png, blue = self.image(), self.image("blue")
@@ -476,6 +489,76 @@ class MediaImportTransportTests(MCPTestMixin, TransactionTestCase):
         )
         self.assertEqual(fixed["id"], media["id"])
         self.assertTrue(self.finalize(item, [fixed])["item"]["mcp_media_completed"])
+
+    @override_settings(MCP_MAX_ACTIVE_MEDIA_UPLOADS=1)
+    def test_begin_releases_an_upload_whose_target_changed_after_the_client_lost_it(self):
+        item = self.call("create_item", item=self.payload())["item"]
+        original, replacement, concurrent = self.image(), self.image("blue"), self.image("red")
+        media = self.upload(self.begin(item["id"], original, attachment_key="photo"), original)
+        lost = self.staged(item["id"], replacement, media_id=media["id"], expected_revision=media["revision"])
+        edited = self.call("update_media", media_id=media["id"], patch={
+            "expected_revision": media["revision"],
+            "content_base64": base64.b64encode(concurrent).decode(),
+        })["media"]
+
+        self.begin(
+            item["id"], replacement, media_id=media["id"], expected_revision=media["revision"],
+            error="revision_conflict",
+        )
+        self.assertFalse(MCPMediaUpload.objects.filter(pk=lost["upload_id"]).exists())
+        self.assertFalse(MCPMediaChunk.objects.filter(upload_id=lost["upload_id"]).exists())
+        resumed = self.begin(item["id"], replacement, media_id=media["id"], expected_revision=edited["revision"])
+        self.assertEqual(self.upload(resumed, replacement)["id"], media["id"])
+
+    @override_settings(MCP_MAX_ACTIVE_MEDIA_UPLOADS=1)
+    def test_commit_releases_uploads_that_fail_media_validation(self):
+        item = self.call("create_item", item=self.payload())["item"]
+        unsupported = b"plain text, not a supported media signature"
+        upload = self.staged(item["id"], unsupported, attachment_key="text")
+        self.call("commit_media_upload", upload_id=upload["upload_id"], error="unsupported_media")
+        self.assertFalse(MCPMediaUpload.objects.filter(pk=upload["upload_id"]).exists())
+
+        video = self.fake_mp4()
+        upload = self.staged(item["id"], video, attachment_key="audio-only")
+        no_video_stream = subprocess.CalledProcessError(1, ["ffmpeg"])
+        with patch("rvmcp.capabilities.subprocess.run", side_effect=no_video_stream):
+            self.call("commit_media_upload", upload_id=upload["upload_id"], error="invalid_media")
+        self.assertFalse(MCPMediaUpload.objects.filter(pk=upload["upload_id"]).exists())
+        self.assertFalse(RVMedia.objects.filter(item_id=item["id"]).exists())
+        self.assertEqual(self.generated_files(), [])
+
+        png = self.image()
+        self.assertEqual(self.upload(self.begin(item["id"], png, attachment_key="photo"), png)["media_type"], 1)
+
+    def test_video_poster_failures_keep_or_release_the_upload(self):
+        item = self.call("create_item", item=self.payload())["item"]
+        video = self.fake_mp4()
+        upload = self.staged(item["id"], video, attachment_key="video")
+        for failure, code in (
+            (FileNotFoundError("ffmpeg"), "poster_unavailable"),
+            (subprocess.TimeoutExpired(["ffmpeg"], 15), "poster_failed"),
+        ):
+            with patch("rvmcp.capabilities.subprocess.run", side_effect=failure):
+                body = self.call("commit_media_upload", upload_id=upload["upload_id"], error=code)
+            self.assertTrue(body["error"]["retryable"])
+            self.assertTrue(MCPMediaUpload.objects.filter(pk=upload["upload_id"]).exists())
+            self.assertFalse(RVMedia.objects.filter(item_id=item["id"]).exists())
+            self.assertEqual(self.generated_files(), [])
+
+        poster = io.BytesIO()
+        Image.new("RGB", (16, 9), "blue").save(poster, "JPEG")
+        with patch("rvmcp.capabilities.subprocess.run", return_value=SimpleNamespace(stdout=poster.getvalue())):
+            media = self.call("commit_media_upload", upload_id=upload["upload_id"])["media"]
+        self.assertEqual(media["media_type"], 2)
+        stored = RVMedia.objects.get(pk=media["id"])
+        self.assertEqual((self.storage / stored.thumbnail).read_bytes(), poster.getvalue())
+
+        other = self.staged(item["id"], video, attachment_key="no-video-stream")
+        with patch("rvmcp.capabilities.subprocess.run", side_effect=subprocess.CalledProcessError(1, ["ffmpeg"])):
+            body = self.call("commit_media_upload", upload_id=other["upload_id"], error="invalid_media")
+        self.assertFalse(body["error"]["retryable"])
+        self.assertFalse(MCPMediaUpload.objects.filter(pk=other["upload_id"]).exists())
+        self.assertEqual(RVMedia.objects.filter(item_id=item["id"]).count(), 1)
 
     @override_settings(ALLOWED_HOSTS=["testserver", "archive.example", "feed.example"])
     def test_rss_emits_served_media_urls_with_the_public_origin_and_preserves_legacy_paths(self):
