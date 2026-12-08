@@ -1,6 +1,4 @@
 from django.shortcuts import render, get_object_or_404
-from django.db.models import Q
-from django.http import Http404
 from django.http.response import HttpResponsePermanentRedirect
 from django.urls import reverse
 
@@ -15,10 +13,23 @@ from rearvue.utils import MONTH_LIST
 from .models import RVItem
 
 
+def _public_items(request):
+    """Publicly visible items for the request's domain."""
+    return RVItem.objects.publicly_visible().filter(domain=request.domain)
+
+
+def _viewable_items(request):
+    """Items the requester may see: everything for the domain owner, otherwise
+    only publicly visible items."""
+    if request.user == request.domain.owner:
+        return RVItem.objects.filter(domain=request.domain)
+    return _public_items(request)
+
+
 @page
 def index(request):
 
-    request.vals["recent"] = list(RVItem.objects.filter(Q(domain=request.domain) & Q(public=True)).order_by("-datetime_created")[:12])
+    request.vals["recent"] = list(_public_items(request).order_by("-datetime_created")[:12])
 
     return render(request, "rvsite/index.html", request.vals)
 
@@ -26,21 +37,21 @@ def index(request):
 @page
 def summary(request):
 
-    item_list = list(RVItem.objects.filter(Q(domain=request.domain) & Q(public=True)).order_by("-datetime_created")[:12])
+    item_list = list(_public_items(request).order_by("-datetime_created")[:12])
 
     request.vals["recent"] = sample_of(item_list, 6)
 
     last_year = datetime.datetime.now() - relativedelta(years=1)
 
-    item_list = list(RVItem.objects.filter(Q(domain=request.domain) & Q(datetime_created__lt=last_year) & Q(public=True) & Q(mirror_state__gte=1)).order_by("-datetime_created")[:12])
-    item_list += list(RVItem.objects.filter(Q(domain=request.domain) & Q(datetime_created__gt=last_year) & Q(public=True) & Q(mirror_state__gte=1)).order_by("datetime_created")[:6])
+    item_list = list(_public_items(request).filter(datetime_created__lt=last_year, mirror_state__gte=1).order_by("-datetime_created")[:12])
+    item_list += list(_public_items(request).filter(datetime_created__gt=last_year, mirror_state__gte=1).order_by("datetime_created")[:6])
 
     request.vals["last_year"] = sample_of(item_list, 6)
 
     five_years = datetime.datetime.now() - relativedelta(years=5)
 
-    item_list = list(RVItem.objects.filter(Q(domain=request.domain) & Q(datetime_created__lt=five_years) & Q(public=True) & Q(mirror_state__gte=1)).order_by("-datetime_created")[:12])
-    item_list += list(RVItem.objects.filter(Q(domain=request.domain) & Q(datetime_created__gt=five_years) & Q(public=True) & Q(mirror_state__gte=1)).order_by("datetime_created")[:6])
+    item_list = list(_public_items(request).filter(datetime_created__lt=five_years, mirror_state__gte=1).order_by("-datetime_created")[:12])
+    item_list += list(_public_items(request).filter(datetime_created__gt=five_years, mirror_state__gte=1).order_by("datetime_created")[:6])
 
     request.vals["five_years"] = sample_of(item_list, 6)
 
@@ -53,16 +64,11 @@ def show_year(request, year):
     start_date = datetime.date(year=int(year), month=1, day=1)
     end_date = datetime.date(year=int(year), month=12, day=31)
 
-    q = (
-        Q(domain=request.domain)
-        & Q(date_created__gte=start_date)
-        & Q(date_created__lte=end_date)
-        & Q(mirror_state__gte=1)
-    )
-    if request.user != request.domain.owner:
-        q &= Q(public=True)
-
-    items = RVItem.objects.filter(q).order_by("?")
+    items = _viewable_items(request).filter(
+        date_created__gte=start_date,
+        date_created__lte=end_date,
+        mirror_state__gte=1,
+    ).order_by("?")
 
     months = []
     for month in MONTH_LIST:
@@ -87,16 +93,13 @@ def show_month(request, year, month):
     start_date = datetime.date(year=int(year), month=int(month), day=1)
     end_date = start_date + relativedelta(months=1)
 
-    q = (
-        Q(domain=request.domain)
-        & Q(date_created__gte=start_date)
-        & Q(date_created__lt=end_date)
-        & Q(mirror_state__gte=1)
+    items = list(
+        _viewable_items(request).filter(
+            date_created__gte=start_date,
+            date_created__lt=end_date,
+            mirror_state__gte=1,
+        ).order_by("datetime_created")
     )
-    if request.user != request.domain.owner:
-        q &= Q(public=True)
-
-    items = list(RVItem.objects.filter(q).order_by("datetime_created"))
 
     request.vals["month_name"] = MONTH_LIST[int(month)]
 
@@ -120,27 +123,19 @@ def show_day(request, year, month, day):
 
     the_date = datetime.date(year=int(year), month=int(month), day=int(day))
 
-    q = (
-        Q(domain=request.domain)
-        & Q(date_created=the_date)
-        & Q(mirror_state=1)
-    )
-    if request.user != request.domain.owner:
-        q &= Q(public=True)
-
-    items = RVItem.objects.filter(q).order_by("datetime_created")
+    items = _viewable_items(request).filter(
+        date_created=the_date,
+        mirror_state=1,
+    ).order_by("datetime_created")
 
     other_items_rs = (
-        RVItem.objects.filter(
-            domain=request.domain,
+        _viewable_items(request).filter(
             date_created__day=int(day),
             date_created__month=int(month),
             mirror_state__gte=1,
         )
         .exclude(date_created__year=int(year))
     )
-    if request.user != request.domain.owner:
-        other_items_rs = other_items_rs.filter(public=True)
 
     other_items = [o for o in other_items_rs if o.thumbnail != ""]
 
@@ -159,18 +154,16 @@ def show_item(request, year, month, day, slug):
     request.vals["year"] = year
     request.vals["day"] = day
 
+    items = _viewable_items(request)
     try:
-        item = RVItem.objects.get(domain=request.domain, slug=slug)
+        item = items.get(slug=slug)
     except RVItem.DoesNotExist:
         legacy_slug = f"post-{slug}"
-        item = get_object_or_404(RVItem, domain=request.domain, slug=legacy_slug)
+        item = get_object_or_404(items, slug=legacy_slug)
         if slug != item.slug:
             return HttpResponsePermanentRedirect(
                 reverse("show_item", args=[year, month, day, item.slug])
             )
-
-    if not item.public and request.user != request.domain.owner:
-        raise Http404()
 
     y, m, d = int(year), int(month), int(day)
     if item.date_created.year != y or item.date_created.month != m or item.date_created.day != d:
@@ -189,16 +182,13 @@ def show_item(request, year, month, day, slug):
     request.vals["item"] = item
 
     other_items_rs = (
-        RVItem.objects.filter(
-            domain=request.domain,
+        _viewable_items(request).filter(
             date_created__day=int(day),
             date_created__month=int(month),
             mirror_state__gte=1,
         )
         .exclude(date_created__year=int(year))
     )
-    if request.user != request.domain.owner:
-        other_items_rs = other_items_rs.filter(public=True)
 
     other_items = [o for o in other_items_rs if o.thumbnail != ""]
 

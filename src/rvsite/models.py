@@ -82,7 +82,31 @@ class RVService(RevisionedModel):
         return "%s (%s) %s" % (self.name, self.type, self.config.get("username", ""))
 
 
+# Not yet moderated, from a service whose owner wants posts held until reviewed.
+HELD_FOR_MODERATION = models.Q(moderated=False, service__hide_unmoderated=True)
+
+
+class RVItemQuerySet(models.QuerySet):
+
+    def held_for_moderation(self):
+        """Items kept off the public site until a moderator decides on them."""
+        return self.filter(HELD_FOR_MODERATION)
+
+    def publicly_visible(self):
+        """Items the public site may list, show or export.
+
+        An item is publicly visible when it is ``public`` and not held for
+        moderation, i.e. a moderator has reviewed it or its service does not
+        require moderation. This is evaluated at query time so toggling
+        ``RVService.hide_unmoderated`` takes effect immediately without
+        rewriting items.
+        """
+        return self.filter(~HELD_FOR_MODERATION, public=True)
+
+
 class RVItem(RevisionedModel):
+
+    objects = RVItemQuerySet.as_manager()
 
     service = models.ForeignKey(RVService, on_delete=models.CASCADE)
     domain = models.ForeignKey(RVDomain, on_delete=models.CASCADE)
