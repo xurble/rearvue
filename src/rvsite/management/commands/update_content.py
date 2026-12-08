@@ -148,9 +148,9 @@ class Command(BaseCommand):
         rss_path = make_full_path(f"media/{domain.name}/rss.xml")
         values = {
             "domain": domain,
-            "items": RVItem.objects.filter(
-                service__domain=domain, public=True
-            ).order_by("-datetime_created")[:25],
+            "items": RVItem.objects.publicly_visible()
+            .filter(domain=domain)
+            .order_by("-datetime_created")[:25],
         }
         with open(rss_path, "w", encoding="utf-8") as output:
             output.write(render_to_string("rss.xml", values))
