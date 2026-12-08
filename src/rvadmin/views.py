@@ -90,7 +90,12 @@ def admin_index(request):
 
 
 MODERATION_PAGE_SIZE = 25
-MODERATION_STATUSES = ("unmoderated", "moderated", "all")
+MODERATION_STATUSES = (
+    ("unmoderated", "Unmoderated"),
+    ("held", "Held for moderation"),
+    ("moderated", "Moderated"),
+    ("all", "All"),
+)
 MODERATION_DECISIONS = {"public": True, "hidden": False}
 
 
@@ -109,7 +114,7 @@ def moderate(request):
             raise Http404("Unknown service")
 
     status = request.GET.get("status", "unmoderated")
-    if status not in MODERATION_STATUSES:
+    if status not in dict(MODERATION_STATUSES):
         status = "unmoderated"
 
     if request.method == "POST":
@@ -138,6 +143,8 @@ def moderate(request):
         items = items.filter(service=service)
     if status == "unmoderated":
         items = items.filter(moderated=False)
+    elif status == "held":
+        items = items.held_for_moderation()
     elif status == "moderated":
         items = items.filter(moderated=True)
     items = (

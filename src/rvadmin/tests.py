@@ -1,13 +1,25 @@
 import datetime
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
 from rvsite.models import RVDomain, RVItem, RVService
 
 
+# Render pages regardless of the local settings_server: accept the test host and
+# serve static files unhashed (tests don't run collectstatic).
+PAGE_RENDER_SETTINGS = {
+    "ALLOWED_HOSTS": ["example.com"],
+    "STORAGES": {
+        "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+        "staticfiles": {"BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage"},
+    },
+}
+
+
+@override_settings(**PAGE_RENDER_SETTINGS)
 class ModerationViewTests(TestCase):
     def setUp(self):
         User = get_user_model()
@@ -123,3 +135,94 @@ class ModerationViewTests(TestCase):
         self.client.force_login(user)
 
         self.assertEqual(self.get().status_code, 403)
+
+    def make_held_fixture(self):
+        held_service = RVService.objects.create(
+            name="Held", type="rss", domain=self.domain, hide_unmoderated=True
+        )
+        return {
+            "held_pending": self.make_item(held_service, "h1"),
+            "held_pending_private": self.make_item(held_service, "h2", public=False),
+            "held_moderated": self.make_item(held_service, "h3", moderated=True),
+            "normal_pending": self.make_item(self.flickr, "n1"),
+            "normal_moderated": self.make_item(self.flickr, "n2", moderated=True),
+            "service": held_service,
+        }
+
+    def test_status_held_lists_only_unmoderated_posts_of_hide_unmoderated_services(self):
+        items = self.make_held_fixture()
+
+        response = self.get({"status": "held"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["status"], "held")
+        self.assertEqual(
+            self.listed_ids(response),
+            {items["held_pending"].id, items["held_pending_private"].id},
+        )
+        self.assertContains(
+            response, '<option value="held" selected>Held for moderation</option>', html=True
+        )
+
+    def test_status_held_combines_with_service_filter(self):
+        items = self.make_held_fixture()
+
+        held = self.get({"status": "held", "service": items["service"].id})
+        other_service = self.get({"status": "held", "service": self.flickr.id})
+
+        self.assertEqual(
+            self.listed_ids(held),
+            {items["held_pending"].id, items["held_pending_private"].id},
+        )
+        self.assertEqual(self.listed_ids(other_service), set())
+
+    def test_status_held_paginates(self):
+        held_service = RVService.objects.create(
+            name="Held", type="rss", domain=self.domain, hide_unmoderated=True
+        )
+        for i in range(30):
+            self.make_item(held_service, str(i))
+        self.make_item(self.flickr, "normal")
+
+        second = self.get({"status": "held", "page": 2})
+
+        self.assertEqual(second.context["page_obj"].paginator.count, 30)
+        self.assertEqual(len(second.context["page_obj"].object_list), 5)
+        self.assertIn("status=held", second.context["filter_query"])
+
+    def test_status_held_survives_saving_decisions(self):
+        items = self.make_held_fixture()
+        query = f"?status=held&service={items['service'].id}"
+
+        response = self.post({f"decision_{items['held_pending'].id}": "public"}, query=query)
+
+        self.assertRedirects(response, f"{self.url}{query}", fetch_redirect_response=False)
+        self.assertEqual(
+            self.listed_ids(self.get({"status": "held", "service": items["service"].id})),
+            {items["held_pending_private"].id},
+        )
+
+    def test_status_all_still_includes_held_posts(self):
+        items = self.make_held_fixture()
+
+        response = self.get({"status": "all"})
+
+        self.assertEqual(
+            self.listed_ids(response),
+            {item.id for key, item in items.items() if key != "service"},
+        )
+
+    def test_invalid_status_falls_back_to_unmoderated(self):
+        items = self.make_held_fixture()
+
+        response = self.get({"status": "bogus"})
+
+        self.assertEqual(response.context["status"], "unmoderated")
+        self.assertEqual(
+            self.listed_ids(response),
+            {
+                items["held_pending"].id,
+                items["held_pending_private"].id,
+                items["normal_pending"].id,
+            },
+        )

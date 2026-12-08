@@ -26,8 +26,8 @@
             {% endfor %}
         </select>
         <select name="status" class="form-control" onchange="this.form.submit()">
-            {% for st in statuses %}
-                <option value="{{ st }}"{% if st == status %} selected{% endif %}>{{ st|capfirst }}</option>
+            {% for value, label in statuses %}
+                <option value="{{ value }}"{% if value == status %} selected{% endif %}>{{ label }}</option>
             {% endfor %}
         </select>
         <noscript><button type="submit" class="btn btn-default">Filter</button></noscript>
