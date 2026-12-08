@@ -36,6 +36,12 @@ from .services import (
 
 MAXIMUM_MEDIA_MANIFEST_RECORDS = 100
 
+# Commit errors determined by the uploaded bytes, which release the upload's quota slot.
+# _inspect_media rejects the signature, the image dimensions, or corrupt image content.
+INSPECTION_CONTENT_ERRORS = frozenset({"unsupported_media", "limit_exceeded", "invalid_media"})
+# _media_poster (through store_media) cannot decode an image or a video frame.
+POSTER_CONTENT_ERRORS = frozenset({"invalid_media"})
+
 
 def maximum_media_chunk_bytes():
     return min(1024 * 1024, maximum_inline_media_bytes())
@@ -265,16 +271,23 @@ def commit_media_upload(client, upload_id):
             return _reject_media_upload(upload, item, error)
 
         if not done:
+            # Only errors determined by the uploaded bytes release the upload: committing the
+            # same bytes can never succeed. Any other error, such as a refused storage root,
+            # rolls back and removes written files but keeps the upload for a retry.
+            try:
+                kind = _inspect_media(content)
+            except MCPServiceError as error:
+                if error.code not in INSPECTION_CONTENT_ERRORS:
+                    raise
+                return _reject_media_upload(upload, item, error)
             try:
                 with transaction.atomic():
-                    kind = _inspect_media(content)
                     if media is None:
                         media = item.rvmedia_set.create(mcp_attachment_key=upload.attachment_key)
                     store_media(media, content, kind, paths, sha256=upload.sha256)
             except MCPServiceError as error:
-                if error.retryable:
+                if error.code not in POSTER_CONTENT_ERRORS:
                     raise
-                # The same bytes can never be stored, so release the quota slot and any files.
                 for path in paths:
                     _delete_controlled_path(path)
                 paths.clear()

@@ -528,7 +528,33 @@ class MediaImportTransportTests(MCPTestMixin, TransactionTestCase):
         self.assertEqual(self.generated_files(), [])
 
         png = self.image()
+        upload = self.staged(item["id"], png, attachment_key="too-large")
+        with override_settings(MCP_MAX_IMAGE_PIXELS=10):
+            self.call("commit_media_upload", upload_id=upload["upload_id"], error="limit_exceeded")
+        self.assertFalse(MCPMediaUpload.objects.filter(pk=upload["upload_id"]).exists())
+
         self.assertEqual(self.upload(self.begin(item["id"], png, attachment_key="photo"), png)["media_type"], 1)
+
+    @override_settings(MCP_MAX_ACTIVE_MEDIA_UPLOADS=1)
+    def test_commit_keeps_the_upload_when_the_server_refuses_its_storage_root(self):
+        item = self.call("create_item", item=self.payload())["item"]
+        png = self.image()
+        upload = self.staged(item["id"], png, attachment_key="photo")
+        chunks = list(MCPMediaChunk.objects.filter(upload_id=upload["upload_id"]).values_list("offset", "data"))
+        public_root = self.storage / "media" / "mcp"
+        with override_settings(MCP_GENERATED_ROOT=public_root):
+            body = self.call("commit_media_upload", upload_id=upload["upload_id"], error="unsafe_path")
+        self.assertFalse(body["error"]["retryable"])
+        self.assertTrue(MCPMediaUpload.objects.filter(pk=upload["upload_id"], response__isnull=True).exists())
+        self.assertEqual(
+            list(MCPMediaChunk.objects.filter(upload_id=upload["upload_id"]).values_list("offset", "data")), chunks
+        )
+        self.assertFalse(RVMedia.objects.filter(item_id=item["id"]).exists())
+        self.assertEqual([path for path in self.storage.rglob("*") if path.is_file()], [])
+
+        # Once the operator corrects the setting, the same upload commits without a new transfer.
+        media = self.call("commit_media_upload", upload_id=upload["upload_id"])["media"]
+        self.assertEqual((self.storage / RVMedia.objects.get(pk=media["id"]).original_media).read_bytes(), png)
 
     def test_video_poster_failures_keep_or_release_the_upload(self):
         item = self.call("create_item", item=self.payload())["item"]
