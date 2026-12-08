@@ -370,6 +370,16 @@ a.carousel-control {
     bottom: auto;
 }
 
+/* The indicator list is an invisible strip much wider than its dots; let taps
+   between the dots reach the slide (and a video's own controls) beneath it. */
+.media-holder .carousel-indicators {
+    pointer-events: none;
+}
+
+.media-holder .carousel-indicators li {
+    pointer-events: auto;
+}
+
 /* The prev/next areas span the reserved height, so drop Bootstrap's shading
    rather than darkening the empty space around shorter images. */
 .media-holder .carousel-control.left,
