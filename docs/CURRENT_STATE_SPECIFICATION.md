@@ -138,7 +138,7 @@ Private items return 404 unless the requester is the domain owner. The page incl
 
 ### PUB-006 — Item rendering
 
-The shared item renderer displays title or date, caption, media, discovered link previews, creation date navigation, and a link to the original service post. Images may be displayed singly or in a carousel; standard videos use controls; media type 3 videos autoplay and loop.
+The shared item renderer displays title or date, caption, media, discovered link previews, creation date navigation, and a link to the original service post. An item with several media shows each one in turn down the page, videos (types 2 and 3) before images, each group in stored (primary key) order. Standard videos use controls and play with sound; media type 3 videos autoplay muted and loop.
 
 Captions are untrusted stored HTML. RSS, Twitter archive, and MCP imports sanitize
 captions on ingest, and `RVItem.display_caption` sanitizes again before marking the

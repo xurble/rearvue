@@ -261,17 +261,12 @@ class RVItem(RevisionedModel):
         return self.rvlink_set.filter(is_context=True)
 
     @property
-    def has_video_media(self):
-        return self.rvmedia_set.filter(media_type=2).exists()
-
-    @property
     def media_list(self):
-        items = list(self.rvmedia_set.all())
-        idx = 0
-        for i in items:
-            i.idx = idx
-            idx += 1
-        return items
+        """Every media item, videos first, each group in the order it was stored."""
+        return sorted(
+            self.rvmedia_set.all(),
+            key=lambda m: (m.media_type not in (2, 3), m.pk),
+        )
 
 
 class RVLink(RevisionedModel):

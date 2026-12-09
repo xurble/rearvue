@@ -123,7 +123,7 @@ class HashedStaticFilesTests(SimpleTestCase):
             html = render_to_string("base.html", {"domain": SimpleNamespace(display_name="x")})
 
             static_urls = re.findall(r'(?:src|href)="(/static/[^"]+)"', html)
-            self.assertEqual(len(static_urls), 7, html)
+            self.assertEqual(len(static_urls), 6, html)
             for url in static_urls:
                 name = url.removeprefix("/static/")
                 self.assertRegex(name, r"\.[0-9a-f]{12}\.", f"not hashed: {url}")
@@ -275,15 +275,58 @@ class ItemMediaRenderingTests(TestCase):
         html = render_to_string("rvsite/item_detail.html", {"item": self.item})
         return BeautifulSoup(html, "html.parser").select_one("div.media-holder")
 
-    def slides(self, holder):
-        return [slide.find(["img", "video"]) for slide in holder.select(".carousel-inner > .item")]
+    def media(self, holder):
+        return holder.select(".media-item")
 
-    def test_carousel_videos_render_as_playable_video_with_sound(self):
+    def test_multiple_media_render_in_sequence_without_carousel(self):
+        self.add_media(1, "one.jpg")
+        self.add_media(1, "two.jpg")
+
+        holder = self.render()
+
+        self.assertIsNone(holder.select_one(".carousel"))
+        self.assertEqual(
+            [m["src"] for m in self.media(holder)],
+            ["/media/one.jpg_o", "/media/two.jpg_o"],
+        )
+
+    def test_videos_come_before_images_in_stored_order(self):
+        self.add_media(1, "photo1.jpg")
+        self.add_media(2, "clip1.mp4")
+        self.add_media(1, "photo2.jpg")
+        self.add_media(3, "loop.mp4")
+        self.add_media(2, "clip2.mp4")
+
+        srcs = [m["src"] for m in self.media(self.render())]
+
+        self.assertEqual(
+            srcs,
+            [
+                "/media/clip1.mp4_o",
+                "/media/loop.mp4_o",
+                "/media/clip2.mp4_o",
+                "/media/photo1.jpg_o",
+                "/media/photo2.jpg_o",
+            ],
+        )
+
+    def test_media_list_orders_by_primary_key_not_insertion_order(self):
+        def add(pk, media_type):
+            RVMedia.objects.create(pk=pk, item=self.item, media_type=media_type)
+
+        add(30, 1)
+        add(40, 2)
+        add(10, 1)
+        add(20, 3)
+
+        self.assertEqual([m.pk for m in self.item.media_list], [20, 40, 10, 30])
+
+    def test_videos_render_as_playable_video_with_sound(self):
         self.add_media(1, "photo.jpg")
         self.add_media(2, "clip.mp4")
 
         holder = self.render()
-        image, video = self.slides(holder)
+        video, image = self.media(holder)
 
         self.assertEqual(image.name, "img")
         self.assertEqual(video.name, "video")
@@ -293,43 +336,7 @@ class ItemMediaRenderingTests(TestCase):
         self.assertFalse(video.has_attr("muted"))
         self.assertFalse(holder.select("img[src$='.mp4_o']"))
 
-    def test_carousel_led_by_video_shows_every_slide(self):
-        self.add_media(2, "clip.mp4")
-        self.add_media(1, "photo.jpg")
-
-        slides = self.slides(self.render())
-
-        self.assertEqual([slide.name for slide in slides], ["video", "img"])
-
-    def test_carousel_with_video_does_not_auto_advance(self):
-        self.add_media(1, "photo.jpg")
-        self.add_media(2, "clip.mp4")
-
-        carousel = self.render().select_one(".carousel")
-
-        self.assertEqual(carousel["data-interval"], "false")
-
-    def test_image_only_carousel_keeps_auto_advance(self):
-        self.add_media(1, "one.jpg")
-        self.add_media(1, "two.jpg")
-
-        carousel = self.render().select_one(".carousel")
-
-        self.assertFalse(carousel.has_attr("data-interval"))
-
-    def test_carousel_controls_target_their_own_item(self):
-        self.add_media(1, "one.jpg")
-        self.add_media(1, "two.jpg")
-
-        holder = self.render()
-        carousel_id = f"carousel-{self.item.id}"
-
-        self.assertEqual(holder.select_one(".carousel")["id"], carousel_id)
-        targets = {a["href"] for a in holder.select("a.carousel-control")}
-        targets |= {li["data-target"] for li in holder.select(".carousel-indicators li")}
-        self.assertEqual(targets, {f"#{carousel_id}"})
-
-    def test_single_video_is_not_a_carousel(self):
+    def test_single_video_renders_with_controls(self):
         self.add_media(2, "clip.mp4")
 
         holder = self.render()
