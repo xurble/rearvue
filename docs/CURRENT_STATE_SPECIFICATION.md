@@ -189,6 +189,10 @@ A superuser can start OAuth for a new or existing Flickr service. New connection
 
 For an existing Twitter service, the connect page labels live connection as broken and offers upload of the archive's `tweets.js`. On an `archive` POST, the view removes the expected `window.YTD.tweets.part0 = ` prefix, parses JSON, and imports non-retweet, non-reply tweets. Input shape and prefix are assumed rather than validated with a user-facing error path.
 
+### ADM-008 — Item visibility and moderation
+
+On an item page, superusers see the item's public/hidden and moderated state, and whether it is currently shown on the public site (it is not while hidden, or while unmoderated on a service with `hide_unmoderated`). `POST /rvadmin/item_status/<id>/` sets `public` from `visibility` (`public` or `hidden`; anything else changes nothing) and sets `moderated` only when the `moderated` checkbox is sent. The checkbox starts ticked, so saving counts as a moderation decision unless it is unticked to send the item back to the moderation queue. Only items in the selected domain can be changed. The user is redirected to a safe same-host referrer or the admin index.
+
 ## 7. Ingestion and scheduled processing
 
 ### ING-001 — Main update command

@@ -531,7 +531,8 @@ class ItemStatusTests(TestCase):
         self.assertEqual(form["action"], reverse("set_item_status", args=[item.id]))
         self.assertTrue(form.select_one("input[value=public]").has_attr("checked"))
         self.assertFalse(form.select_one("input[value=hidden]").has_attr("checked"))
-        self.assertFalse(form.select_one("input[name=moderated]").has_attr("checked"))
+        # Saving counts as a moderation decision unless the box is unticked.
+        self.assertTrue(form.select_one("input[name=moderated]").has_attr("checked"))
 
     def test_item_page_status_for_shown_and_hidden_posts(self):
         shown = self.make_item(self.service, "s", moderated=True)
@@ -541,8 +542,52 @@ class ItemStatusTests(TestCase):
             soup = BeautifulSoup(self.item_page(item).content, "html.parser")
             return " ".join(soup.select_one(".rvadmin .item-status").get_text().split())
 
+        hidden_unmoderated = self.make_item(self.held_service, "hu", public=False)
+
         self.assertEqual(status(shown), "Public · Moderated · shown on the public site")
         self.assertEqual(status(hidden), "Hidden · Moderated · not on the public site")
+        # Hidden wins: moderating it would not publish it, so it is not "held".
+        self.assertEqual(
+            status(hidden_unmoderated), "Hidden · Not moderated · not on the public site"
+        )
+
+    def test_saving_public_with_default_controls_publishes_a_held_post(self):
+        item = self.make_item(self.held_service, "h")
+        soup = BeautifulSoup(self.item_page(item).content, "html.parser")
+        form = soup.select_one("form.item-status-form")
+        data = {"visibility": "public"}
+        if form.select_one("input[name=moderated]").has_attr("checked"):
+            data["moderated"] = "1"
+
+        self.post(item, data)
+
+        self.assertIn(item.id, RVItem.objects.publicly_visible().values_list("id", flat=True))
+
+    def test_saving_bumps_the_revision(self):
+        self.post(self.item, {"visibility": "hidden", "moderated": "1"})
+
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.revision, 2)
+
+    def test_logged_out_post_redirects_to_login_and_changes_nothing(self):
+        self.client.logout()
+
+        response = self.post(self.item, {"visibility": "hidden", "moderated": "1"})
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("login", response["Location"])
+        self.item.refresh_from_db()
+        self.assertTrue(self.item.public)
+        self.assertFalse(self.item.moderated)
+
+    def test_without_referer_redirects_to_admin_index(self):
+        response = self.client.post(
+            reverse("set_item_status", args=[self.item.id]),
+            {"visibility": "hidden", "moderated": "1"},
+            HTTP_HOST=self.domain.name,
+        )
+
+        self.assertRedirects(response, reverse("admin_index"), fetch_redirect_response=False)
 
     def test_item_page_has_no_admin_controls_for_visitors(self):
         self.client.logout()
