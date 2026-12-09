@@ -322,6 +322,15 @@ div.post .media-item {
     margin: 10px auto;
 }
 
+/* Until a video's data loads (Safari waits for play), it takes its poster's
+   size, and posters are small thumbnails, so it would grow when played. Fill
+   the content width instead, as full-size images do; the poster has the
+   video's aspect ratio, so the height stays put too. */
+div.post .media-holder video {
+    width: 100%;
+    height: auto;
+}
+
 div.fp_links ul {
     margin-bottom: 20px;
     margin-top:0px;
