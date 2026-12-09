@@ -4,6 +4,7 @@ from urllib.parse import urlparse
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.db import models
+from django.urls import reverse
 from django.utils.safestring import mark_safe
 from django.utils.text import slugify
 
@@ -129,6 +130,7 @@ class RVItem(RevisionedModel):
     raw_data = models.TextField(blank=True, default='')
 
     mirror_state = models.IntegerField(default=0)
+    mcp_media_completed = models.BooleanField(default=False)
 
     moderated = models.BooleanField(default=False)
     edited = models.BooleanField(default=False)
@@ -216,6 +218,11 @@ class RVItem(RevisionedModel):
         return MONTH_LIST[int(self.date_created.month)]
 
     @property
+    def thumbnail_url(self):
+        media = self.rvmedia_set.first()
+        return media.thumbnail_url if media else ""
+
+    @property
     def thumbnail(self):
         media = self.rvmedia_set.first()
         return media.thumbnail if media else ""
@@ -226,9 +233,19 @@ class RVItem(RevisionedModel):
         return m.media_type if m else 0
 
     @property
+    def primary_media_url(self):
+        media = self.rvmedia_set.first()
+        return media.primary_media_url if media else ""
+
+    @property
     def primary_media(self):
         m = self.rvmedia_set.first()
         return m.primary_media if m else ""
+
+    @property
+    def original_media_url(self):
+        media = self.rvmedia_set.first()
+        return media.original_media_url if media else ""
 
     @property
     def original_media(self):
@@ -293,6 +310,35 @@ class RVMedia(RevisionedModel):
     primary_media = models.CharField(max_length=256, blank=True, default='')
     media_type = models.IntegerField(default=0, choices=((0, "None"), (1, "Image"), (2, "Video"), (3, "Autoplaying Video")))
     thumbnail = models.CharField(max_length=256, blank=True, default='')
+    mcp_attachment_key = models.CharField(max_length=128, null=True, blank=True)
+    mcp_content_sha256 = models.CharField(max_length=64, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=("item", "mcp_attachment_key"),
+                name="rvmedia_item_mcp_attachment_key_unique",
+            ),
+        ]
+
+    def _archive_media_url(self, stored_path, variant):
+        if not stored_path:
+            return ""
+        if self.mcp_content_sha256:
+            return reverse("archive_media", args=(self.pk, variant))
+        return "/" + stored_path
+
+    @property
+    def thumbnail_url(self):
+        return self._archive_media_url(self.thumbnail, "thumbnail")
+
+    @property
+    def primary_media_url(self):
+        return self._archive_media_url(self.primary_media, "primary")
+
+    @property
+    def original_media_url(self):
+        return self._archive_media_url(self.original_media, "original")
 
     @property
     def medium(self) -> str:

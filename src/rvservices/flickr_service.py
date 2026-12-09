@@ -13,8 +13,9 @@ from rvservices.results import (
     OperationResult,
     complete_media_replacement,
     fail_media_replacement,
+    locked_provider_item,
     log_safe_exception,
-    snapshot_media_ids,
+    provider_media_pass,
 )
 from rvsite.models import RVItem, RVMedia, RVService
 
@@ -129,16 +130,20 @@ def _upsert_flickr_item(service, config, photo, upload_date):
             "datetime_created": taken_datetime,
         },
     )
-    item.title = photo["title"]
-    item.caption = photo["description"]["_content"]
-    item.public = photo["ispublic"] == 1
-    item.datetime_created = taken_datetime
-    item.date_created = taken_datetime.date()
-    item.remote_url = "https://www.flickr.com/photos/{username}/{id}/".format(
-        username=config.get("username", ""), id=photo["id"]
-    )
-    item.raw_data = json.dumps(photo)
-    item.save()
+    # Provider visibility still applies when MCP owns the stored media.
+    with locked_provider_item(item, allow_completed=True) as item:
+        if item is None:
+            return
+        item.title = photo["title"]
+        item.caption = photo["description"]["_content"]
+        item.public = photo["ispublic"] == 1
+        item.datetime_created = taken_datetime
+        item.date_created = taken_datetime.date()
+        item.remote_url = "https://www.flickr.com/photos/{username}/{id}/".format(
+            username=config.get("username", ""), id=photo["id"]
+        )
+        item.raw_data = json.dumps(photo)
+        item.save()
 
 
 def mirror_flickr():
@@ -156,24 +161,40 @@ def mirror_flickr():
             result += OperationResult(failed=1)
             continue
 
-        queue = RVItem.objects.filter(mirror_state=0, service=service)[:100]
-        for item in queue:
-            previous_media_ids = snapshot_media_ids(item)
-            try:
-                _mirror_flickr_item(client, item)
-                complete_media_replacement(item, previous_media_ids)
-                result += OperationResult(processed=1)
-            except OPERATIONAL_EXCEPTIONS as exc:
-                fail_media_replacement(item, previous_media_ids)
-                log_safe_exception(
-                    logger,
-                    "Flickr mirror failed service_id=%s item_id=%s",
-                    service.id,
-                    item.id,
-                    exc=exc,
-                )
-                result += OperationResult(failed=1)
+        queue = (
+            RVItem.objects.filter(mirror_state=0, service=service, mcp_media_completed=False)
+            .exclude(rvmedia__mcp_content_sha256__gt="")[:100]
+        )
+        for candidate in queue:
+            result += _mirror_flickr_candidate(client, candidate)
     return result
+
+
+def mirror_flickr_item(item):
+    """Mirror one Flickr item's media, as the MCP ``media_mirror`` job does."""
+    return _mirror_flickr_candidate(_flickr_client(item.service), item)
+
+
+def _mirror_flickr_candidate(client, candidate):
+    with provider_media_pass(candidate) as claim:
+        if claim is None:
+            return OperationResult()
+        item = claim.item
+        try:
+            _mirror_flickr_item(client, item)
+            if complete_media_replacement(claim):
+                return OperationResult(processed=1)
+            return OperationResult()
+        except OPERATIONAL_EXCEPTIONS as exc:
+            fail_media_replacement(claim)
+            log_safe_exception(
+                logger,
+                "Flickr mirror failed service_id=%s item_id=%s",
+                item.service_id,
+                item.id,
+                exc=exc,
+            )
+            return OperationResult(failed=1)
 
 
 def _mirror_flickr_item(client, item):

@@ -86,6 +86,10 @@ MCP_MAX_RAW_DATA_BYTES = getattr(settings_server, "MCP_MAX_RAW_DATA_BYTES", 256 
 MCP_MAX_REQUEST_BODY_BYTES = getattr(
     settings_server, "MCP_MAX_REQUEST_BODY_BYTES", 3 * 1024 * 1024
 )
+# Match the tightest reverse-proxy request limit on the MCP endpoint.
+MCP_PROXY_MAX_REQUEST_BODY_BYTES = getattr(
+    settings_server, "MCP_PROXY_MAX_REQUEST_BODY_BYTES", 3 * 1024 * 1024
+)
 MCP_IDEMPOTENCY_TTL_SECONDS = getattr(
     settings_server, "MCP_IDEMPOTENCY_TTL_SECONDS", 24 * 60 * 60
 )
@@ -101,6 +105,9 @@ MCP_DESTRUCTIVE_PREVIEW_TTL_SECONDS = getattr(
 )
 MCP_MAX_DESTRUCTIVE_RECORDS = getattr(settings_server, "MCP_MAX_DESTRUCTIVE_RECORDS", 100)
 MCP_MAX_MEDIA_BYTES = getattr(settings_server, "MCP_MAX_MEDIA_BYTES", 25 * 1024 * 1024)
+MCP_MEDIA_UPLOAD_TTL_SECONDS = getattr(settings_server, "MCP_MEDIA_UPLOAD_TTL_SECONDS", 24 * 60 * 60)
+MCP_MAX_ACTIVE_MEDIA_UPLOADS = getattr(settings_server, "MCP_MAX_ACTIVE_MEDIA_UPLOADS", 8)
+MCP_FFMPEG_EXECUTABLE = getattr(settings_server, "MCP_FFMPEG_EXECUTABLE", "ffmpeg")
 MCP_MAX_IMAGE_PIXELS = getattr(settings_server, "MCP_MAX_IMAGE_PIXELS", 40_000_000)
 MCP_MAX_LINK_RESPONSE_BYTES = getattr(settings_server, "MCP_MAX_LINK_RESPONSE_BYTES", 1024 * 1024)
 MCP_MAX_ARCHIVE_BYTES = getattr(settings_server, "MCP_MAX_ARCHIVE_BYTES", 2 * 1024 * 1024)

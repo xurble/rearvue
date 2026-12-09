@@ -1,11 +1,12 @@
 import hashlib
 import secrets
+import uuid
 
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils import timezone
 
-from rvsite.models import RVDomain
+from rvsite.models import RVDomain, RVItem
 
 MCP_SCOPES = frozenset({"domain:owner"})
 
@@ -180,3 +181,30 @@ class MCPDestructivePreview(models.Model):
 
     class Meta:
         ordering = ("-created_at", "-id")
+
+
+class MCPMediaUpload(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    client = models.ForeignKey(MCPClient, on_delete=models.CASCADE)
+    item = models.ForeignKey(RVItem, on_delete=models.CASCADE)
+    domain = models.ForeignKey(RVDomain, on_delete=models.CASCADE)
+    target_media_id = models.PositiveBigIntegerField(null=True)
+    expected_revision = models.PositiveBigIntegerField(null=True)
+    attachment_key = models.CharField(max_length=128, blank=True)
+    sha256 = models.CharField(max_length=64)
+    size = models.PositiveBigIntegerField()
+    chunk_size = models.PositiveIntegerField()
+    received = models.PositiveBigIntegerField(default=0)
+    expires_at = models.DateTimeField(db_index=True)
+    response = models.JSONField(null=True)
+
+
+class MCPMediaChunk(models.Model):
+    upload = models.ForeignKey(MCPMediaUpload, on_delete=models.CASCADE, related_name="chunks")
+    offset = models.PositiveBigIntegerField()
+    data = models.BinaryField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("upload", "offset"), name="rvmcp_upload_chunk_offset_unique"),
+        ]

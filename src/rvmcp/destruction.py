@@ -81,7 +81,7 @@ def calculate_impact(domain_id, selector, *, lock=False):
         "poster_domain_ids": [],
     }
     if resource == "media":
-        impact["controlled_file_count"] = sum(bool(row.original_media) for row in rows)
+        impact["controlled_file_count"] = len({path for row in rows for path in (row.original_media, row.primary_media, row.thumbnail) if path})
     elif resource == "items":
         media_queryset = RVMedia.objects.filter(item_id__in=ids).order_by("id")
         link_queryset = RVLink.objects.filter(item_id__in=ids).order_by("id")
@@ -95,7 +95,7 @@ def calculate_impact(domain_id, selector, *, lock=False):
         poster_domains = list(poster_queryset)
         impact["media_count"] = len(media)
         impact["link_count"] = len(links)
-        impact["controlled_file_count"] = sum(bool(row.original_media) for row in media)
+        impact["controlled_file_count"] = len({path for row in media for path in (row.original_media, row.primary_media, row.thumbnail) if path})
         impact["media_records"] = [{"id": row.id, "revision": row.revision} for row in media]
         impact["link_records"] = [{"id": row.id, "revision": row.revision} for row in links]
         impact["poster_domain_ids"] = [domain.id for domain in poster_domains]
@@ -147,6 +147,14 @@ def preview_delete(client, domain_id, resource, ids):
     }
 
 
+def _media_paths(queryset):
+    return sorted({
+        path
+        for paths in queryset.values_list("original_media", "primary_media", "thumbnail")
+        for path in paths if path
+    })
+
+
 def _cleanup_after_delete(audit_id, stored_paths):
     failures = []
     for index, stored_path in enumerate(stored_paths):
@@ -192,15 +200,9 @@ def _confirm_delete_transactional(client, preview_id, confirmation_token):
         resource = preview.selector["resource"]
         ids = preview.selector["ids"]
         if resource == "media":
-            stored_paths = list(
-                RVMedia.objects.filter(id__in=ids, item__domain_id=preview.domain_id)
-                .order_by("id")
-                .values_list("original_media", flat=True)
-            )
+            stored_paths = _media_paths(RVMedia.objects.filter(id__in=ids, item__domain_id=preview.domain_id))
         elif resource == "items":
-            stored_paths = list(
-                RVMedia.objects.filter(item_id__in=ids).order_by("id").values_list("original_media", flat=True)
-            )
+            stored_paths = _media_paths(RVMedia.objects.filter(item_id__in=ids))
             RVDomain.objects.filter(poster_image_id__in=ids).update(
                 poster_image=None,
                 revision=F("revision") + 1,

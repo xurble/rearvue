@@ -25,6 +25,7 @@ MCP_MAX_PAGE_SIZE = 100
 MCP_MAX_BULK_ITEMS = 100
 MCP_MAX_RAW_DATA_BYTES = 256 * 1024
 MCP_MAX_REQUEST_BODY_BYTES = 3 * 1024 * 1024
+MCP_PROXY_MAX_REQUEST_BODY_BYTES = 3 * 1024 * 1024
 MCP_IDEMPOTENCY_TTL_SECONDS = 24 * 60 * 60
 MCP_GENERATED_ROOT = "/srv/rearvue/data/mcp-generated"
 MCP_MAX_JOB_ATTEMPTS = 3
@@ -34,6 +35,9 @@ MCP_JOB_RESULT_MAX_BYTES = 256 * 1024
 MCP_DESTRUCTIVE_PREVIEW_TTL_SECONDS = 5 * 60
 MCP_MAX_DESTRUCTIVE_RECORDS = 100
 MCP_MAX_MEDIA_BYTES = 25 * 1024 * 1024
+MCP_MAX_ACTIVE_MEDIA_UPLOADS = 8
+MCP_MEDIA_UPLOAD_TTL_SECONDS = 24 * 60 * 60
+MCP_FFMPEG_EXECUTABLE = "ffmpeg"
 MCP_MAX_IMAGE_PIXELS = 40_000_000
 MCP_MAX_LINK_RESPONSE_BYTES = 1024 * 1024
 MCP_MAX_ARCHIVE_BYTES = 2 * 1024 * 1024
@@ -230,6 +234,20 @@ Example media creation arguments:
 
 Media downloads use `/mcp-download/media/<id>/` and require the same bearer token and domain grant as MCP. Responses are attachments with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. No client-supplied path is ever resolved.
 
+### Import or repair an item with media
+
+1. Use `rearvue_v1_upsert_item` with the service, source item ID, and original timestamp to import a missing post. Use `rearvue_v1_get_item` with `include_media: true` to find an existing post, its revision, and any placeholder media.
+2. Call `rearvue_v1_begin_media_upload` with the numeric `item_id`, original byte `size`, and lowercase hexadecimal `sha256`. Supply a stable `attachment_key` for a new attachment, or supply `media_id` and that record's `expected_revision` to replace an existing attachment. Use the same attachment key for retries of the same source attachment.
+3. If begin returns a `media` result, its original and poster are stored, so go to finalization. If the stored files are missing, begin with the same attachment key returns an upload that repairs the same media record. A repeated replacement whose files are missing fails with `media_incomplete` and the current revision in `details`; begin again with that revision to repair it. Otherwise append with `rearvue_v1_append_media_upload`, passing `upload_id`, the next zero-based byte `offset`, and `content_base64`. Start at the returned `received_bytes`, sending exactly `chunk_bytes` decoded bytes per request until the final chunk. The final chunk contains the remaining bytes. Replaying the same bytes at the same offset is safe, and repeating begin returns the current offset. Uploads are scoped to the initiating client, its current grant, and the selected item.
+4. Call `rearvue_v1_commit_media_upload` with the upload ID. It verifies the total size and SHA-256, validates media content, and writes the original and a JPEG thumbnail or video poster. Commit returns the media ID and revision. Repeating a successful commit with that upload ID returns its recorded result. A new begin checks the live attachment. Commit discards staging only when the upload can never succeed: `checksum_mismatch`, a terminal target conflict (`revision_conflict`, `identity_conflict`, `not_found`, or `media_incomplete`), or content errors determined by the bytes, which are `unsupported_media`, `invalid_media`, and `limit_exceeded` for image dimensions. Every other commit error keeps the upload for another commit and removes any files written. That includes retryable poster failures (`poster_unavailable`, `poster_failed`) and server-side storage errors such as `unsafe_path`. Begin also releases the caller's active uploads whose target can no longer commit, such as a replacement whose media changed after the client lost its upload ID. After a revision conflict, read the item and media again, then begin with the current revision.
+5. Call `rearvue_v1_finalize_item_media` with `item_id`, the current item `expected_revision`, the complete `media` list of `{"id": 7, "revision": 2}` records, and an `idempotency_key`. Finalization checks the current manifest and files before completing the item. It keeps the item's timestamp, caption, and visibility and makes it visible on archive pages according to its visibility. Provider mirror jobs skip completed items. Flickr synchronization still applies provider metadata and visibility updates. If a file or poster is missing, repair it through MCP and submit the updated manifest.
+
+The same finalization tool works after `rearvue_v1_create_media` or `rearvue_v1_update_media`. For inline bytes, discovery reports `maximum_inline_media_bytes`. For chunked uploads it reports `maximum_media_bytes` for the complete original and `maximum_media_chunk_bytes` per chunk. The limits account for base64 expansion, JSON-RPC overhead, and the smaller of the application and configured proxy limits. If a proxy limit changes, update `MCP_PROXY_MAX_REQUEST_BODY_BYTES` to match it.
+
+Incomplete uploads have a fixed expiry and a per-client quota. The upload bytes are staged in bounded database chunks and discarded on commit, terminal commit failure, or expiry. The MCP job worker removes expired uploads, and begin also clears expired uploads for the caller. Keep the worker running for cleanup of uploads from inactive clients. Attachment identity remains on the media after the upload receipt expires.
+
+The archive reads MCP originals and posters from private generated storage through host-scoped URLs. Private posts require the domain owner's archive session. Responses support byte ranges and use `Cache-Control: no-store`. FFmpeg must be available to create MP4 posters. The poster is a separate file and video, audio, and other data in the original are preserved byte-for-byte.
+
 ## Exports
 
 `rearvue_v1_export_json` returns deterministic records ordered by record family and stable integer ID. Filters support `domain_ids`, `kinds`, and a timezone-aware `updated_after`. The first page materializes the normalized records under database locks; its opaque cursor binds that immutable server-side snapshot to the client and filters. Later source updates therefore cannot add, omit, or change records between pages. Snapshot creation reads and locks at most `MCP_MAX_EXPORT_SNAPSHOT_RECORDS` source rows, including parent rows needed to prevent dependent inserts; larger selections return `limit_exceeded` and must use the asynchronous NDJSON export. Snapshots expire after `MCP_EXPORT_SNAPSHOT_TTL_SECONDS` (24 hours by default), and completed or expired snapshots are removed. Families are domains, services, items, media manifests, and links. Media manifests contain authenticated download references, never stored paths. Service configuration, credentials, state, bearer tokens, Django users, settings, and signing material are excluded.
@@ -254,7 +272,7 @@ The registry does not accept module names, callables, management commands, SQL, 
 
 ## Twitter archive import
 
-`rearvue_v1_submit_twitter_archive` accepts a bounded base64-encoded Twitter `tweets.js` file for a Twitter service in a granted domain. The effective raw archive limit is the smaller of `MCP_MAX_ARCHIVE_BYTES` and the capacity that fits, after base64 expansion and reserved JSON-RPC envelope space, within `MCP_MAX_REQUEST_BODY_BYTES`; discovery reports that effective limit as `maximum_archive_bytes`. The same `import_twitter_archive` application service is called by the MCP job and the existing admin upload. It validates the JavaScript wrapper, UTF-8, JSON shape, record count, tweet identity, entity containers, and timestamp; uses `(service, tweet id)` idempotency; HTML-escapes generated captions; stores canonical bounded JSON; reports per-record failures without content; and never attempts social login or archive download.
+`rearvue_v1_submit_twitter_archive` accepts a bounded base64-encoded Twitter `tweets.js` file for a Twitter service in a granted domain. The effective raw archive limit is the smaller of `MCP_MAX_ARCHIVE_BYTES` and the capacity that fits, after base64 expansion and reserved JSON-RPC envelope space, within the effective MCP request body limit; discovery reports that effective limit as `maximum_archive_bytes`. The same `import_twitter_archive` application service is called by the MCP job and the existing admin upload. It validates the JavaScript wrapper, UTF-8, JSON shape, record count, tweet identity, entity containers, and timestamp; uses `(service, tweet id)` idempotency; HTML-escapes generated captions; stores canonical bounded JSON; reports per-record failures without content; and never attempts social login or archive download.
 
 Example submission:
 

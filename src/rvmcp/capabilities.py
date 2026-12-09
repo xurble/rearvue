@@ -1,10 +1,13 @@
 import base64
 import binascii
+import hashlib
 import io
 import json
 import os
 import secrets
+import subprocess
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from bs4 import BeautifulSoup
@@ -12,7 +15,7 @@ from django.conf import settings
 from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from rearvue.utils import get_public_url, validate_public_http_url
 from rvsite.models import RVItem, RVLink, RVMedia, RVService
@@ -25,6 +28,7 @@ from .services import (
     accessible_domain_ids,
     audit,
     canonical_hash,
+    request_body_limit,
     require_domain,
     require_scope,
     serialize_service,
@@ -229,10 +233,8 @@ def serialize_media(media):
     }
 
 
-def _media_for_client(client, media_id, *, lock=False):
+def _media_for_client(client, media_id):
     queryset = RVMedia.objects.select_related("item", "item__domain")
-    if lock:
-        queryset = queryset.select_for_update()
     try:
         media_id = int(media_id)
     except (TypeError, ValueError) as exc:
@@ -272,6 +274,32 @@ def get_media(client, media_id):
     return serialize_media(_media_for_client(client, media_id))
 
 
+MEDIA_REQUEST_ENVELOPE_BYTES = 16 * 1024
+POSTER_MAX_BYTES = 512 * 1024
+POSTER_DIMENSION = 400
+
+
+def maximum_inline_media_bytes():
+    available = max(0, request_body_limit() - MEDIA_REQUEST_ENVELOPE_BYTES)
+    return min(settings.MCP_MAX_MEDIA_BYTES, (available // 4) * 3)
+
+
+def decode_media_base64(encoded, limit):
+    if not isinstance(encoded, str):
+        raise MCPServiceError("validation_error", "content_base64 must be a string.", path="content_base64")
+    if len(encoded) > ((limit + 2) // 3) * 4:
+        raise MCPServiceError("limit_exceeded", "Encoded media exceeds the configured limit.", path="content_base64")
+    try:
+        content = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise MCPServiceError("validation_error", "content_base64 is invalid.", path="content_base64") from exc
+    if not content:
+        raise MCPServiceError("validation_error", "Media content is empty.", path="content_base64")
+    if len(content) > limit:
+        raise MCPServiceError("limit_exceeded", "Media exceeds the configured limit.", path="content_base64")
+    return content
+
+
 def _read_media_source(payload):
     if not isinstance(payload, dict):
         raise MCPServiceError("validation_error", "Media must be an object.", path="media")
@@ -281,15 +309,7 @@ def _read_media_source(payload):
             "validation_error", "Supply exactly one of content_base64 or source_url.", path="media"
         )
     if sources[0] == "content_base64":
-        encoded = payload["content_base64"]
-        if not isinstance(encoded, str):
-            raise MCPServiceError("validation_error", "content_base64 must be a string.", path="content_base64")
-        if len(encoded) > ((settings.MCP_MAX_MEDIA_BYTES + 2) // 3) * 4 + 8:
-            raise MCPServiceError("limit_exceeded", "Encoded media exceeds the configured limit.", path="content_base64")
-        try:
-            content = base64.b64decode(encoded, validate=True)
-        except (ValueError, binascii.Error) as exc:
-            raise MCPServiceError("validation_error", "content_base64 is invalid.", path="content_base64") from exc
+        return decode_media_base64(payload["content_base64"], maximum_inline_media_bytes())
     else:
         url = _bounded_string(payload["source_url"], "source_url", 2048, required=True)
         if not validate_public_http_url(url):
@@ -349,31 +369,33 @@ def _inspect_media(content):
                 image.verify()
         except MCPServiceError:
             raise
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
+        except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as exc:
             raise MCPServiceError("invalid_media", "Image content is corrupt or does not match its signature.") from exc
     return kind
 
 
 def _generated_root():
     root = Path(settings.MCP_GENERATED_ROOT)
-    if root.exists() and root.is_symlink():
+    if root.is_symlink():
         raise MCPServiceError("unsafe_path", "Generated storage root may not be a symlink.")
-    root.mkdir(parents=True, exist_ok=True)
     resolved = root.resolve()
     data_root = Path(settings.DATA_STORE).resolve()
-    try:
-        resolved.relative_to(data_root)
-    except ValueError as exc:
-        raise MCPServiceError("unsafe_path", "Generated storage must be contained by DATA_STORE.") from exc
+    public_roots = {(data_root / "media").resolve()}
+    if settings.MEDIA_ROOT:
+        public_roots.add(Path(settings.MEDIA_ROOT).resolve())
+    if data_root not in resolved.parents or any(
+        resolved == public_root or public_root in resolved.parents for public_root in public_roots
+    ):
+        raise MCPServiceError("unsafe_path", "Generated storage must be in a private directory under DATA_STORE.")
     return resolved, data_root
 
 
 def _write_media_file(media, content, extension):
     root, data_root = _generated_root()
     folder = root / "media" / str(media.item.domain_id) / str(media.id)
-    folder.mkdir(parents=True, exist_ok=True)
-    if folder.is_symlink() or root not in folder.resolve().parents:
+    if folder.resolve() != folder:
         raise MCPServiceError("unsafe_path", "Generated media directory is unsafe.")
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     destination = folder / f"{secrets.token_hex(16)}.{extension}"
     temporary = None
     try:
@@ -391,15 +413,112 @@ def _write_media_file(media, content, extension):
     return str(destination.relative_to(data_root))
 
 
-def controlled_media_path(media):
-    if not media.original_media:
+def controlled_generated_media_path(media, stored_path):
+    root, data_root = _generated_root()
+    folder = root / "media" / str(media.item.domain_id) / str(media.id)
+    candidate = data_root / stored_path
+    if candidate.parent != folder or candidate.resolve(strict=True) != candidate or not candidate.is_file():
+        raise MCPServiceError("unsafe_path", "Media path is outside its controlled directory.")
+    return candidate
+
+
+def _media_poster(content, path, media_type):
+    if media_type == 1:
+        try:
+            with Image.open(io.BytesIO(content)) as image:
+                image = ImageOps.exif_transpose(image)
+                image.thumbnail((POSTER_DIMENSION, POSTER_DIMENSION))
+                poster = io.BytesIO()
+                image.convert("RGB").save(poster, format="JPEG")
+                return poster.getvalue()
+        except (Image.DecompressionBombError, OSError, ValueError) as exc:
+            raise MCPServiceError("invalid_media", "The image could not be decoded.") from exc
+
+    # Force the MP4 demuxer and disable external track references. Only the
+    # server-selected input file is opened, and only one scaled frame is encoded.
+    try:
+        result = subprocess.run(
+            [
+                settings.MCP_FFMPEG_EXECUTABLE,
+                "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-max_alloc", str(128 * 1024 * 1024),
+                "-protocol_whitelist", "file,pipe",
+                "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0",
+                "-threads", "1", "-max_pixels", str(settings.MCP_MAX_IMAGE_PIXELS),
+                "-i", str(path), "-map", "0:v:0", "-an", "-sn", "-dn",
+                "-filter_threads", "1", "-vf",
+                f"scale=w={POSTER_DIMENSION}:h={POSTER_DIMENSION}:force_original_aspect_ratio=decrease",
+                "-frames:v", "1", "-threads", "1", "-fs", str(POSTER_MAX_BYTES),
+                "-c:v", "mjpeg", "-f", "image2pipe", "pipe:1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=True,
+        )
+    except OSError as exc:
+        raise MCPServiceError("poster_unavailable", "The video poster generator is unavailable.", retryable=True) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise MCPServiceError("poster_failed", "Video poster generation timed out.", retryable=True) from exc
+    except subprocess.CalledProcessError as exc:
+        raise MCPServiceError("invalid_media", "A video frame could not be decoded from the MP4.") from exc
+    if not result.stdout.startswith(b"\xff\xd8\xff") or len(result.stdout) > POSTER_MAX_BYTES:
+        raise MCPServiceError("invalid_media", "The MP4 did not produce a usable video poster.")
+    return result.stdout
+
+
+@contextmanager
+def media_write_transaction():
+    paths = []
+    try:
+        with transaction.atomic():
+            yield paths
+    except BaseException:
+        for path in paths:
+            _delete_controlled_path(path)
+        raise
+
+
+def store_media(media, content, kind, new_paths, *, sha256=None):
+    _name, _mime, extension, media_type = kind
+    old_paths = {media.original_media, media.primary_media, media.thumbnail} - {""}
+    original = _write_media_file(media, content, extension)
+    new_paths.append(original)
+    original_path = controlled_generated_media_path(media, original)
+    thumbnail = _write_media_file(media, _media_poster(content, original_path, media_type), "jpg")
+    new_paths.append(thumbnail)
+    media.media_type = media_type
+    media.original_media = original
+    media.primary_media = original
+    media.thumbnail = thumbnail
+    media.mcp_content_sha256 = sha256 or hashlib.sha256(content).hexdigest()
+    media.save(update_fields=["media_type", "original_media", "primary_media", "thumbnail", "mcp_content_sha256"])
+    for old_path in old_paths:
+        transaction.on_commit(lambda path=old_path: _delete_controlled_path(path))
+
+
+def lock_media_item(client, item_id):
+    item = RVItem.objects.select_for_update().filter(
+        pk=item_id, domain_id__in=accessible_domain_ids(client)
+    ).first()
+    if item is None:
+        raise MCPServiceError("not_found", "Item not found.", path="item_id")
+    return item
+
+
+def controlled_media_path(media, *, stored_path=None):
+    if stored_path is None:
+        stored_path = media.original_media
+    if not stored_path:
         raise MCPServiceError("not_found", "Media file is not available.")
+    if media.mcp_content_sha256:
+        return controlled_generated_media_path(media, stored_path)
     generated_root, data_root = _generated_root()
     legacy_root_path = data_root / "media"
     if legacy_root_path.exists() and legacy_root_path.is_symlink():
         raise MCPServiceError("unsafe_path", "Legacy media storage root may not be a symlink.")
     legacy_root = legacy_root_path.resolve()
-    candidate = data_root / media.original_media
+    candidate = data_root / stored_path
     if candidate.is_symlink():
         raise MCPServiceError("unsafe_path", "Media path is unsafe.")
     resolved = candidate.resolve(strict=True)
@@ -450,21 +569,12 @@ def create_media(client, payload):
         raise MCPServiceError("validation_error", f"Unknown fields: {', '.join(unknown)}.", path=unknown[0])
     item = _item_for_client(client, payload["item_id"])
     content = _read_media_source(payload)
-    _name, _mime, extension, media_type = _inspect_media(content)
-    media = RVMedia.objects.create(item=item, media_type=media_type)
-    stored_path = ""
-    completed = False
-    try:
-        stored_path = _write_media_file(media, content, extension)
-        media.original_media = stored_path
-        media.primary_media = stored_path
-        media.save(update_fields=["original_media", "primary_media"])
-        completed = True
-    finally:
-        if not completed:
-            media.delete()
-            _delete_controlled_path(stored_path)
-    audit(client, "create_media", MCPAuditRecord.Outcome.SUCCESS, domain=item.domain, ids=[media.id])
+    kind = _inspect_media(content)
+    with media_write_transaction() as paths:
+        item = lock_media_item(client, item.pk)
+        media = RVMedia.objects.create(item=item)
+        store_media(media, content, kind, paths)
+        audit(client, "create_media", MCPAuditRecord.Outcome.SUCCESS, domain=item.domain, ids=[media.id])
     return media
 
 
@@ -476,31 +586,21 @@ def update_media(client, media_id, payload):
     if unknown:
         raise MCPServiceError("validation_error", f"Unknown fields: {', '.join(unknown)}.", path=unknown[0])
     revision = _expected_revision(payload)
+    item_id = _media_for_client(client, media_id).item_id
     content = _read_media_source(payload)
-    _name, _mime, extension, media_type = _inspect_media(content)
-    new_path = ""
-    committed = False
-    try:
-        with transaction.atomic():
-            media = _media_for_client(client, media_id, lock=True)
-            if media.revision != revision:
-                raise MCPServiceError(
-                    "revision_conflict", "The media changed after the supplied revision.",
-                    details={"current_revision": media.revision},
-                )
-            old_path = media.original_media
-            new_path = _write_media_file(media, content, extension)
-            media.media_type = media_type
-            media.original_media = new_path
-            media.primary_media = new_path
-            media.thumbnail = ""
-            media.save(update_fields=["media_type", "original_media", "primary_media", "thumbnail"])
-            transaction.on_commit(lambda: _delete_controlled_path(old_path))
-        committed = True
-    finally:
-        if new_path and not committed:
-            _delete_controlled_path(new_path)
-    audit(client, "update_media", MCPAuditRecord.Outcome.SUCCESS, domain=media.item.domain, ids=[media.id])
+    kind = _inspect_media(content)
+    with media_write_transaction() as paths:
+        item = lock_media_item(client, item_id)
+        media = item.rvmedia_set.select_for_update().filter(pk=media_id).first()
+        if media is None:
+            raise MCPServiceError("not_found", "Media not found.", path="media_id")
+        if media.revision != revision:
+            raise MCPServiceError(
+                "revision_conflict", "The media changed after the supplied revision.",
+                details={"current_revision": media.revision},
+            )
+        store_media(media, content, kind, paths)
+        audit(client, "update_media", MCPAuditRecord.Outcome.SUCCESS, domain=item.domain, ids=[media.id])
     return media
 
 

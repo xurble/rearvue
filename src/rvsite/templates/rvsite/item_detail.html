@@ -27,11 +27,11 @@
                             {% for m in media %}
                                 <div class="item {% if m.idx == 0 %}active{% endif %}">
                                   {% if m.media_type == 2 %}
-                                    <video src="/{{m.original_media}}" class="carousel" controls playsinline preload="metadata"{% if m.thumbnail != "" %} poster="/{{m.thumbnail}}"{% endif %}></video>
+                                    <video src="{{ m.original_media_url }}" class="carousel" controls playsinline preload="metadata"{% if m.thumbnail != "" %} poster="{{ m.thumbnail_url }}"{% endif %}></video>
                                   {% elif m.media_type == 3 %}
-                                    <video src="/{{m.original_media}}" class="carousel" autoplay loop muted playsinline></video>
+                                    <video src="{{ m.original_media_url }}" class="carousel" autoplay loop muted playsinline></video>
                                   {% else %}
-                                    <img src="/{{m.primary_media}}" alt="{{item.title}}" class="carousel">
+                                    <img src="{{ m.primary_media_url }}" alt="{{item.title}}" class="carousel">
                                   {% endif %}
                                 </div>
                             {% endfor %}
@@ -48,11 +48,11 @@
                           </a>
                         </div>
                     {% elif item.media_type == 1 %}
-                        <img src="/{{item.primary_media}}" alt="{{item.title}}" style="max-width:100%">
+                        <img src="{{ item.primary_media_url }}" alt="{{item.title}}" style="max-width:100%">
                     {% elif item.media_type == 2 %}
-                        <video src="/{{item.original_media}}" alt="{{item.title}}" style="max-width:100%" controls{% if item.thumbnail != "" %} poster="/{{item.thumbnail}}"{% endif %}></video>
+                        <video src="{{ item.original_media_url }}" alt="{{item.title}}" style="max-width:100%" controls{% if item.thumbnail != "" %} poster="{{ item.thumbnail_url }}"{% endif %}></video>
                     {% elif item.media_type == 3 %}
-                        <video src="/{{item.original_media}}" alt="{{item.title}}" style="max-width:100%" autoplay loop playsinline></video>
+                        <video src="{{ item.original_media_url }}" alt="{{item.title}}" style="max-width:100%" autoplay loop playsinline></video>
                     {% endif %}
                     {% endwith %}
                 </div>

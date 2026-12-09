@@ -62,6 +62,10 @@ class MCPServiceError(Exception):
         return {"ok": False, "error": error}
 
 
+def request_body_limit():
+    return min(settings.MCP_MAX_REQUEST_BODY_BYTES, settings.MCP_PROXY_MAX_REQUEST_BODY_BYTES)
+
+
 def authenticate_token(token):
     if not token or not token.startswith("rvmcp_"):
         return None
@@ -144,6 +148,7 @@ def serialize_item(item, client, include_media=False, include_links=False):
         "moderated": item.moderated,
         "edited": item.edited,
         "mirror_state": item.mirror_state,
+        "mcp_media_completed": item.mcp_media_completed,
     }
     if "domain:owner" in client.scopes:
         try:

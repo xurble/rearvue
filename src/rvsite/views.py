@@ -125,7 +125,7 @@ def show_day(request, year, month, day):
 
     items = _viewable_items(request).filter(
         date_created=the_date,
-        mirror_state=1,
+        mirror_state__gte=1,
     ).order_by("datetime_created")
 
     other_items_rs = (

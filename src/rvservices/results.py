@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 
 import flickrapi
 import requests
 from django.conf import settings
 from django.core.exceptions import ObjectDoesNotExist
 from django.db import DatabaseError, transaction
+from django.db.models.signals import post_save
 from PIL import Image
+
+from rvsite.models import RVMedia
 
 logger = logging.getLogger(__name__)
 
@@ -29,32 +35,200 @@ OPERATIONAL_EXCEPTIONS = (
 )
 
 
-def snapshot_media_ids(item) -> list[int]:
-    """Record media rows that must survive until replacement fully succeeds."""
+def _provider_may_write(item, *, protect_imported_media, allow_completed) -> bool:
+    if item.mcp_media_completed and not allow_completed:
+        return False
+    return not (protect_imported_media and item.rvmedia_set.exclude(mcp_content_sha256="").exists())
 
-    return list(item.rvmedia_set.values_list("id", flat=True))
+
+def _lock_item(model, item_id):
+    return model.objects.select_for_update().filter(pk=item_id).first()
 
 
-def complete_media_replacement(item, previous_media_ids: list[int]) -> None:
-    """Atomically publish staged media and advance the item's mirror state."""
+@contextmanager
+def locked_provider_item(candidate, *, protect_imported_media=False, allow_completed=False):
+    """Lock an item for a short, database-only provider update.
 
+    Recheck under the same item lock as MCP media writes and completion: a provider may
+    have selected this item before an MCP import committed. Never perform network I/O in
+    this block. It holds the item row lock on MySQL and the database write lock on SQLite.
+    Passes that fetch from a provider use ``claim_provider_item`` or ``provider_media_pass``.
+    """
     with transaction.atomic():
-        if previous_media_ids:
-            item.rvmedia_set.filter(id__in=previous_media_ids).delete()
-        item.mirror_state = 1
-        item.save(update_fields=["mirror_state"])
+        item = _lock_item(type(candidate), candidate.pk)
+        if item and not _provider_may_write(
+            item, protect_imported_media=protect_imported_media, allow_completed=allow_completed
+        ):
+            item = None
+        yield item
 
 
-def fail_media_replacement(item, previous_media_ids: list[int]) -> None:
-    """Discard staged rows, preserve prior media, and make the item retryable."""
+class ProviderClaim:
+    """Item state a provider pass observed under a short lock, before its network I/O.
 
-    staged_media = item.rvmedia_set.exclude(id__in=previous_media_ids)
-    staged_rows = list(staged_media)
-    staged_media.delete()
-    _remove_media_files(item.id, staged_rows)
-    if item.mirror_state != 0:
-        item.mirror_state = 0
-        item.save(update_fields=["mirror_state"])
+    MCP media writes and finalization lock the same item row. Instead of holding that lock
+    while the provider downloads, the pass records what it saw and ``publish_provider_item``
+    re-checks it under a second short lock. If MCP (or another pass) changed the item in
+    between, the provider's result is discarded.
+    """
+
+    def __init__(self, item, *, protect_imported_media, allow_completed, track_revision):
+        self.item = item
+        self.model = type(item)
+        self.item_id = item.pk
+        self.revision = item.revision
+        self.mirror_state = item.mirror_state
+        self.media = tuple(item.rvmedia_set.order_by("id").values_list("id", "revision"))
+        self.protect_imported_media = protect_imported_media
+        self.allow_completed = allow_completed
+        self.track_revision = track_revision
+        # Media rows this pass created, keyed by primary key, tracked by _track_staged_media.
+        self.staged = {}
+
+    @property
+    def media_ids(self) -> list[int]:
+        return [media_id for media_id, _revision in self.media]
+
+    def holds(self, item) -> bool:
+        if self.track_revision and item.revision != self.revision:
+            return False
+        if item.mirror_state != self.mirror_state or not _provider_may_write(
+            item, protect_imported_media=self.protect_imported_media, allow_completed=self.allow_completed
+        ):
+            return False
+        current = tuple(item.rvmedia_set.filter(id__in=self.media_ids).order_by("id").values_list("id", "revision"))
+        return current == self.media
+
+
+def claim_provider_item(
+    candidate, *, protect_imported_media=False, allow_completed=False, track_revision=True
+):
+    """Check under a short item lock that a provider pass may run, without keeping the lock.
+
+    Returns ``(item, claim)``, or ``(None, None)`` when the item is gone or owned by MCP.
+    Fetch outside any transaction, then write through ``publish_provider_item(claim)``.
+    """
+    with transaction.atomic():
+        item = _lock_item(type(candidate), candidate.pk)
+        if item is None or not _provider_may_write(
+            item, protect_imported_media=protect_imported_media, allow_completed=allow_completed
+        ):
+            return None, None
+        return item, ProviderClaim(
+            item,
+            protect_imported_media=protect_imported_media,
+            allow_completed=allow_completed,
+            track_revision=track_revision,
+        )
+
+
+@contextmanager
+def publish_provider_item(claim):
+    """Re-lock a claimed item briefly; yield it only if nothing changed since the claim."""
+    with transaction.atomic():
+        item = _lock_item(claim.model, claim.item_id)
+        yield item if item is not None and claim.holds(item) else None
+
+
+_active_media_pass = ContextVar("rvservices_active_media_pass", default=None)
+
+
+def _track_staged_media(sender, instance, created, raw=False, **kwargs):
+    claim = _active_media_pass.get()
+    if claim is not None and created and not raw and instance.item_id == claim.item_id:
+        claim.staged[instance.pk] = instance
+
+
+post_save.connect(_track_staged_media, sender=RVMedia, dispatch_uid="rvservices.results.track_staged_media")
+
+
+@contextmanager
+def provider_media_pass(candidate):
+    """Claim an item for provider media mirroring and track the media rows it stages.
+
+    Yields the claim, or ``None`` when MCP owns the item's media. Staging writes run in
+    autocommit while the provider downloads, so no transaction or row lock is held during
+    network I/O. Finish with ``complete_media_replacement`` or ``fail_media_replacement``.
+    An unexpected exception discards the staged rows and their files.
+    """
+    item, claim = claim_provider_item(candidate, protect_imported_media=True, track_revision=False)
+    if claim is None:
+        yield None
+        return
+    token = _active_media_pass.set(claim)
+    try:
+        yield claim
+    except BaseException:
+        _discard_staged_media(claim)
+        raise
+    finally:
+        _active_media_pass.reset(token)
+
+
+def complete_media_replacement(claim, *, replace_existing=True) -> bool:
+    """Publish staged media and advance the mirror state if the item is unchanged.
+
+    Returns ``False`` after discarding this pass's staged rows and files when MCP imported
+    or completed media, or another pass published, while the provider was fetching.
+    """
+    with publish_provider_item(claim) as item:
+        published = item is not None
+        if published:
+            if replace_existing and claim.media_ids:
+                item.rvmedia_set.filter(id__in=claim.media_ids).delete()
+            item.mirror_state = 1
+            item.save(update_fields=["mirror_state"])
+    if published:
+        # Stop tracking only after the publish committed. If the commit fails, the error
+        # propagates and the caller's failure path still discards the staged rows.
+        claim.staged.clear()
+        return True
+    _discard_staged_media(claim)
+    return False
+
+
+def fail_media_replacement(claim) -> None:
+    """Discard this pass's staged rows and files, and make an unchanged item retryable."""
+
+    _discard_staged_media(claim)
+    if _transaction_failed():
+        return
+    with publish_provider_item(claim) as item:
+        if item is not None and item.mirror_state != 0:
+            item.mirror_state = 0
+            item.save(update_fields=["mirror_state"])
+
+
+def _transaction_failed() -> bool:
+    connection = transaction.get_connection()
+    return connection.in_atomic_block and connection.needs_rollback
+
+
+def _discard_staged_media(claim) -> None:
+    """Delete the rows this pass staged, then their files once the deletion commits."""
+
+    staged = list(claim.staged.values())
+    claim.staged.clear()
+    if not staged:
+        return
+    if _transaction_failed():
+        # A caller's transaction is already failing and will roll the staged rows back.
+        _remove_media_files(claim.item_id, staged)
+        return
+    with transaction.atomic():
+        current = {
+            row.pk: row
+            for row in RVMedia.objects.select_for_update().filter(pk__in=[row.pk for row in staged])
+        }
+        # MCP may have replaced a staged row in place; that row and its files are MCP's now.
+        # A row another pass already deleted leaves files named after it that nothing uses.
+        discarded = [
+            current.get(row.pk, row)
+            for row in staged
+            if row.pk not in current or not current[row.pk].mcp_content_sha256
+        ]
+        RVMedia.objects.filter(pk__in=[row.pk for row in discarded]).delete()
+        transaction.on_commit(partial(_remove_media_files, claim.item_id, discarded))
 
 
 def _remove_media_files(item_id: int, media_rows: list[object]) -> None:

@@ -14,6 +14,7 @@ from .capabilities import (
     create_link,
     create_media,
     create_service,
+    maximum_inline_media_bytes,
     safe_service_with_count,
     serialize_job,
     serialize_link,
@@ -49,6 +50,7 @@ from .contracts import (
     LinkCreateInput,
     LinkPatchInput,
     MediaCreateInput,
+    MediaManifestEntry,
     MediaPatchInput,
     ServiceCreateInput,
     ServicePatchInput,
@@ -57,12 +59,22 @@ from .db import database_sync_to_async
 from .destruction import confirm_delete, preview_delete
 from .exports import export_json_page, submit_export
 from .jobs import registered_operations
+from .media_import import (
+    MAXIMUM_MEDIA_MANIFEST_RECORDS,
+    append_media_upload,
+    begin_media_upload,
+    commit_media_upload,
+    finalize_item_media,
+    maximum_media_chunk_bytes,
+    run_media_mutation,
+)
 from .models import MCP_SCOPES, MCPClient
 from .services import (
     MCPServiceError,
     _item_for_client,
     bulk_upsert_items,
     create_item,
+    request_body_limit,
     require_domain,
     require_scope,
     search_items,
@@ -125,11 +137,16 @@ async def discover() -> dict[str, Any]:
                 "maximum_page_size": settings.MCP_MAX_PAGE_SIZE,
                 "maximum_bulk_items": settings.MCP_MAX_BULK_ITEMS,
                 "maximum_raw_data_bytes": settings.MCP_MAX_RAW_DATA_BYTES,
-                "maximum_request_body_bytes": settings.MCP_MAX_REQUEST_BODY_BYTES,
+                "maximum_request_body_bytes": request_body_limit(),
                 "maximum_archive_bytes": maximum_archive_bytes(),
                 "maximum_export_snapshot_records": settings.MCP_MAX_EXPORT_SNAPSHOT_RECORDS,
                 "idempotency_ttl_seconds": settings.MCP_IDEMPOTENCY_TTL_SECONDS,
                 "maximum_media_bytes": settings.MCP_MAX_MEDIA_BYTES,
+                "maximum_inline_media_bytes": maximum_inline_media_bytes(),
+                "maximum_media_chunk_bytes": maximum_media_chunk_bytes(),
+                "maximum_active_media_uploads": settings.MCP_MAX_ACTIVE_MEDIA_UPLOADS,
+                "media_upload_ttl_seconds": settings.MCP_MEDIA_UPLOAD_TTL_SECONDS,
+                "maximum_media_manifest_records": MAXIMUM_MEDIA_MANIFEST_RECORDS,
                 "maximum_image_pixels": settings.MCP_MAX_IMAGE_PIXELS,
                 "maximum_destructive_records": settings.MCP_MAX_DESTRUCTIVE_RECORDS,
                 "destructive_preview_ttl_seconds": settings.MCP_DESTRUCTIVE_PREVIEW_TTL_SECONDS,
@@ -153,7 +170,8 @@ async def discover() -> dict[str, Any]:
             "media": {
                 "read_expansion": True,
                 "writes": True,
-                "sources": ["inline_base64", "public_http_url"],
+                "sources": ["inline_base64", "public_http_url", "chunked_upload"],
+                "item_finalization": True,
                 "formats": ["jpeg", "png", "webp", "gif", "mp4"],
                 "authenticated_downloads": True,
             },
@@ -359,6 +377,62 @@ async def media_update(media_id: int, patch: MediaPatchInput) -> dict[str, Any]:
     )
 
 
+@mcp.tool(name="rearvue_v1_begin_media_upload", structured_output=True)
+async def media_upload_begin(
+    item_id: int,
+    size: int,
+    sha256: str,
+    attachment_key: str | None = None,
+    media_id: int | None = None,
+    expected_revision: int | None = None,
+) -> dict[str, Any]:
+    """Start or resume an upload using a stable attachment key or a media ID and revision."""
+    return await _run(
+        lambda: run_media_mutation(
+            _client(), "begin_media_upload",
+            lambda client: begin_media_upload(
+                client, item_id, size, sha256, attachment_key=attachment_key,
+                media_id=media_id, expected_revision=expected_revision,
+            ),
+        )
+    )
+
+
+@mcp.tool(name="rearvue_v1_append_media_upload", structured_output=True)
+async def media_upload_append(upload_id: str, offset: int, content_base64: str) -> dict[str, Any]:
+    """Append the negotiated chunk at a byte offset, or replay an identical chunk."""
+    return await _run(
+        lambda: run_media_mutation(
+            _client(), "append_media_upload",
+            lambda client: append_media_upload(client, upload_id, offset, content_base64),
+        )
+    )
+
+
+@mcp.tool(name="rearvue_v1_commit_media_upload", structured_output=True)
+async def media_upload_commit(upload_id: str) -> dict[str, Any]:
+    """Verify the full upload and store its original bytes and archive poster."""
+    return await _run(
+        lambda: run_media_mutation(
+            _client(), "commit_media_upload",
+            lambda client: commit_media_upload(client, upload_id),
+        )
+    )
+
+
+@mcp.tool(name="rearvue_v1_finalize_item_media", structured_output=True)
+async def item_media_finalize(
+    item_id: int, expected_revision: int, media: list[MediaManifestEntry], idempotency_key: str
+) -> dict[str, Any]:
+    """Complete an imported or repaired item using its exact current media manifest."""
+    return await _run(
+        lambda: run_media_mutation(
+            _client(), "finalize_item_media",
+            lambda client: finalize_item_media(client, item_id, expected_revision, media, idempotency_key),
+        )
+    )
+
+
 @mcp.tool(name="rearvue_v1_create_service", structured_output=True)
 async def service_create(service: ServiceCreateInput) -> dict[str, Any]:
     """Create a service with safe fields only; no credentials or provider state are accepted."""
@@ -465,7 +539,7 @@ def build_application():
         streamable_http_path="/",
         stateless_http=True,
         json_response=True,
-        max_request_body_size=settings.MCP_MAX_REQUEST_BODY_BYTES,
+        max_request_body_size=request_body_limit(),
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=list(settings.MCP_ALLOWED_HOSTS),

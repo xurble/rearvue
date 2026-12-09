@@ -5,6 +5,7 @@ import uuid
 from django.core.management.base import BaseCommand, CommandError
 
 from rvmcp.jobs import run_one_job
+from rvmcp.media_import import purge_expired_media_uploads
 
 
 class Command(BaseCommand):
@@ -28,7 +29,12 @@ class Command(BaseCommand):
             raise CommandError("--worker-id must be at most 128 characters.")
 
         processed = 0
+        next_cleanup = 0
         while True:
+            now = time.monotonic()
+            if now >= next_cleanup:
+                purge_expired_media_uploads()
+                next_cleanup = now + 60
             claimed = run_one_job(worker_id)
             if claimed:
                 processed += 1

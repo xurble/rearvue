@@ -10,10 +10,13 @@ from rearvue import utils
 from rvservices.results import (
     OPERATIONAL_EXCEPTIONS,
     OperationResult,
+    claim_provider_item,
     complete_media_replacement,
     fail_media_replacement,
+    locked_provider_item,
     log_safe_exception,
-    snapshot_media_ids,
+    provider_media_pass,
+    publish_provider_item,
 )
 from rvsite.captions import sanitize_caption_html
 from rvsite.models import RVItem, RVMedia
@@ -69,6 +72,12 @@ def _import_tweet(service, tweet):
             "datetime_created": created_at,
         },
     )
+    with locked_provider_item(item) as current:
+        if current is not None:
+            _update_imported_tweet(current, service, tweet, created_at)
+
+
+def _update_imported_tweet(item, service, tweet, created_at):
     item.caption = tweet["full_text"]
 
     for mention in reversed(tweet["entities"]["user_mentions"]):
@@ -131,14 +140,19 @@ def find_twitter_links(specific_item=None):
         )[:100]
 
     result = OperationResult()
-    for item in queue:
+    for candidate in queue:
+        # Resolve and preview links without a transaction, then publish only if the item
+        # is unchanged, so a concurrent MCP edit is never overwritten.
+        item, claim = claim_provider_item(candidate)
+        if item is None:
+            continue
         try:
             tweet = json.loads(item.raw_data)
             urls = tweet["entities"].get("urls", [])
             if not urls:
                 urls = _discover_archive_urls(item, tweet)
 
-            item.rvlink_set.filter(is_context=False).delete()
+            links = []
             for url in urls:
                 expanded_url = url["expanded_url"]
                 # Archives often leave quote-tweet links as unexpanded t.co
@@ -149,12 +163,21 @@ def find_twitter_links(specific_item=None):
                 # (twitter.com/x.com don't serve previews to crawlers).
                 if _is_tweet_host(_hostname(expanded_url)):
                     continue
-                linked, _message = utils.make_link(expanded_url, item)
-                if not linked:
+                link, _message = utils.preview_link(expanded_url, item)
+                if link is None:
                     raise RuntimeError("Twitter link preview failed")
+                links.append(link)
 
-            item.mirror_state = 2
-            item.save(update_fields=["caption", "mirror_state"])
+            with publish_provider_item(claim) as current:
+                if current is None:
+                    continue
+                current.rvlink_set.filter(is_context=False).delete()
+                for link in links:
+                    link.item = current
+                    link.save()
+                current.caption = item.caption
+                current.mirror_state = 2
+                current.save(update_fields=["caption", "mirror_state"])
             result += OperationResult(processed=1)
         except OPERATIONAL_EXCEPTIONS as exc:
             log_safe_exception(
@@ -200,40 +223,44 @@ def mirror_twitter(specific_item=None):
     else:
         queue = RVItem.objects.filter(
             mirror_state=0,
+            mcp_media_completed=False,
             service__type="twitter",
             service__live=True,
-        )[:100]
+        ).exclude(rvmedia__mcp_content_sha256__gt="")[:100]
 
     result = OperationResult()
-    for item in queue:
-        previous_media_ids = snapshot_media_ids(item)
-        try:
-            tweet = json.loads(item.raw_data)
-            entities = tweet.get("extended_entities") or tweet.get("entities") or {}
-            media_items = entities.get("media") or []
-            if not media_items:
-                # Queued for mirroring but the payload carries no media: there is
-                # nothing to fetch. Advance the item without touching any media
-                # it already has, rather than failing on every run.
-                complete_media_replacement(item, [])
-                result += OperationResult(processed=1)
+    for candidate in queue:
+        with provider_media_pass(candidate) as claim:
+            if claim is None:
                 continue
+            item = claim.item
+            try:
+                tweet = json.loads(item.raw_data)
+                entities = tweet.get("extended_entities") or tweet.get("entities") or {}
+                media_items = entities.get("media") or []
+                if not media_items:
+                    # Queued for mirroring but the payload carries no media: there is
+                    # nothing to fetch. Advance the item without touching any media
+                    # it already has, rather than failing on every run.
+                    if complete_media_replacement(claim, replace_existing=False):
+                        result += OperationResult(processed=1)
+                    continue
 
-            for media_data in media_items:
-                _mirror_twitter_media(item, media_data)
+                for media_data in media_items:
+                    _mirror_twitter_media(item, media_data)
 
-            complete_media_replacement(item, previous_media_ids)
-            result += OperationResult(processed=1)
-        except OPERATIONAL_EXCEPTIONS as exc:
-            fail_media_replacement(item, previous_media_ids)
-            log_safe_exception(
-                logger,
-                "Twitter mirror failed service_id=%s item_id=%s",
-                item.service_id,
-                item.id,
-                exc=exc,
-            )
-            result += OperationResult(failed=1)
+                if complete_media_replacement(claim):
+                    result += OperationResult(processed=1)
+            except OPERATIONAL_EXCEPTIONS as exc:
+                fail_media_replacement(claim)
+                log_safe_exception(
+                    logger,
+                    "Twitter mirror failed service_id=%s item_id=%s",
+                    item.service_id,
+                    item.id,
+                    exc=exc,
+                )
+                result += OperationResult(failed=1)
     return result
 
 

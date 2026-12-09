@@ -17,9 +17,9 @@
                 <div class="moderation-media">
                     {% for m in item.rvmedia_set.all %}
                         {% if m.thumbnail %}
-                            <img src="/{{ m.thumbnail }}" alt="" loading="lazy">
+                            <img src="{{ m.thumbnail_url }}" alt="" loading="lazy">
                         {% elif m.media_type == 1 and m.primary_media %}
-                            <img src="/{{ m.primary_media }}" alt="" loading="lazy">
+                            <img src="{{ m.primary_media_url }}" alt="" loading="lazy">
                         {% endif %}
                     {% endfor %}
                 </div>

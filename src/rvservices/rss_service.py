@@ -12,10 +12,13 @@ from rearvue import utils
 from rvservices.results import (
     OPERATIONAL_EXCEPTIONS,
     OperationResult,
+    claim_provider_item,
     complete_media_replacement,
     fail_media_replacement,
+    locked_provider_item,
     log_safe_exception,
-    snapshot_media_ids,
+    provider_media_pass,
+    publish_provider_item,
 )
 from rvsite.captions import sanitize_caption_html
 from rvsite.models import RVItem, RVLink, RVMedia, RVService
@@ -85,20 +88,23 @@ def _ingest_rss_service(service):
                     "datetime_created": created_at,
                 },
             )
-            item.title = post.title
-            item.caption = sanitize_caption_html(post.body)
-            item.datetime_created = created_at
-            item.date_created = datetime.date(
-                year=item.datetime_created.year,
-                month=item.datetime_created.month,
-                day=item.datetime_created.day,
-            )
-            item.remote_url = post.link
-            item.raw_data = str(post.id)
-            if post.enclosures.count() == 0 and item.mirror_state == 0:
-                item.mirror_state = 1
-            item.save()
-            result += OperationResult(processed=1)
+            with locked_provider_item(item) as item:
+                if item is None:
+                    continue
+                item.title = post.title
+                item.caption = sanitize_caption_html(post.body)
+                item.datetime_created = created_at
+                item.date_created = datetime.date(
+                    year=item.datetime_created.year,
+                    month=item.datetime_created.month,
+                    day=item.datetime_created.day,
+                )
+                item.remote_url = post.link
+                item.raw_data = str(post.id)
+                if post.enclosures.count() == 0 and item.mirror_state == 0:
+                    item.mirror_state = 1
+                item.save()
+                result += OperationResult(processed=1)
         except OPERATIONAL_EXCEPTIONS as exc:
             log_safe_exception(
                 logger,
@@ -117,33 +123,37 @@ def mirror_rss(specific_item=None):
     else:
         queue = RVItem.objects.filter(
             mirror_state=0,
+            mcp_media_completed=False,
             service__type="rss",
             service__live=True,
-        )[:50]
+        ).exclude(rvmedia__mcp_content_sha256__gt="")[:50]
 
     result = OperationResult()
-    for item in queue:
-        previous_media_ids = snapshot_media_ids(item)
-        try:
-            post = Post.objects.get(id=int(item.raw_data))
+    for candidate in queue:
+        with provider_media_pass(candidate) as claim:
+            if claim is None:
+                continue
+            item = claim.item
+            try:
+                post = Post.objects.get(id=int(item.raw_data))
 
-            for enclosure in post.enclosures.all():
-                if not enclosure.type.startswith(("image/", "video/")):
-                    continue
-                _mirror_rss_enclosure(item, enclosure)
+                for enclosure in post.enclosures.all():
+                    if not enclosure.type.startswith(("image/", "video/")):
+                        continue
+                    _mirror_rss_enclosure(item, enclosure)
 
-            complete_media_replacement(item, previous_media_ids)
-            result += OperationResult(processed=1)
-        except OPERATIONAL_EXCEPTIONS as exc:
-            fail_media_replacement(item, previous_media_ids)
-            log_safe_exception(
-                logger,
-                "RSS mirror failed service_id=%s item_id=%s",
-                item.service_id,
-                item.id,
-                exc=exc,
-            )
-            result += OperationResult(failed=1)
+                if complete_media_replacement(claim):
+                    result += OperationResult(processed=1)
+            except OPERATIONAL_EXCEPTIONS as exc:
+                fail_media_replacement(claim)
+                log_safe_exception(
+                    logger,
+                    "RSS mirror failed service_id=%s item_id=%s",
+                    item.service_id,
+                    item.id,
+                    exc=exc,
+                )
+                result += OperationResult(failed=1)
     return result
 
 
@@ -191,13 +201,22 @@ def find_rss_links(specific_item=None):
         )[:50]
 
     result = OperationResult()
-    for item in queue:
+    for candidate in queue:
+        # Fetch the preview without a transaction, then publish only if the item is unchanged.
+        item, claim = claim_provider_item(candidate)
+        if item is None:
+            continue
         try:
             last_link = _find_last_rss_link(item.caption)
-            if last_link:
-                _update_rss_link(item, last_link)
-            item.mirror_state = 2
-            item.save(update_fields=["mirror_state"])
+            link = _preview_rss_link(item, last_link) if last_link else None
+            with publish_provider_item(claim) as current:
+                if current is None:
+                    continue
+                if link is not None:
+                    link.item = current
+                    link.save()
+                current.mirror_state = 2
+                current.save(update_fields=["mirror_state"])
             result += OperationResult(processed=1)
         except OPERATIONAL_EXCEPTIONS as exc:
             log_safe_exception(
@@ -225,7 +244,8 @@ def _find_last_rss_link(caption):
     return last_link
 
 
-def _update_rss_link(item, url):
+def _preview_rss_link(item, url):
+    """Return the unsaved link for ``url`` with its preview, or ``None`` when access is denied."""
     link = item.rvlink_set.filter(url=url).first()
     if link is None:
         link = RVLink(url=url, item=item)
@@ -243,9 +263,9 @@ def _update_rss_link(item, url):
             preview.image = ""
 
     if preview.title == "Access denied":
-        return
+        return None
 
     link.title = preview.title or ""
     link.image = preview.image or ""
     link.description = preview.description or ""
-    link.save()
+    return link
