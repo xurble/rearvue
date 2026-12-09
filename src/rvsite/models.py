@@ -180,6 +180,16 @@ class RVItem(RevisionedModel):
         return self.slug
 
     @property
+    def is_held_for_moderation(self):
+        """Mirrors ``HELD_FOR_MODERATION`` for a single loaded item."""
+        return not self.moderated and self.service.hide_unmoderated
+
+    @property
+    def is_publicly_visible(self):
+        """Mirrors ``RVItemQuerySet.publicly_visible`` for a single loaded item."""
+        return self.public and not self.is_held_for_moderation
+
+    @property
     def display_title(self):
         if self.title != "":
             return self.title

@@ -232,6 +232,28 @@ def fix_item(request, iid):
 @login_required
 @admin_page
 @require_POST
+def set_item_status(request, iid):
+    """Set one post's visibility and moderation status from its page."""
+    visibility = request.POST.get("visibility")
+    if visibility not in MODERATION_DECISIONS:
+        messages.warning(request, "Choose public or hidden.")
+        return _safe_admin_redirect(request)
+
+    with transaction.atomic():
+        item = get_object_or_404(
+            RVItem.objects.select_for_update(), id=iid, domain=request.domain
+        )
+        item.public = MODERATION_DECISIONS[visibility]
+        item.moderated = request.POST.get("moderated") == "1"
+        item.save(update_fields=["public", "moderated"])
+
+    messages.success(request, "Saved.")
+    return _safe_admin_redirect(request)
+
+
+@login_required
+@admin_page
+@require_POST
 def contextualize_item(request, iid):
 
     dbitem = get_object_or_404(RVItem, id=iid, domain=request.domain)

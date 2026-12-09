@@ -20,6 +20,7 @@ urlpatterns = [
     
     path('fix_item/<int:iid>/', fix_item, name='fix_item'),
     path('contextualize_item/<int:iid>/', contextualize_item, name='contextualize_item'),
+    path('item_status/<int:iid>/', set_item_status, name='set_item_status'),
 
 
 ]
