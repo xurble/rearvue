@@ -146,6 +146,14 @@ body {
     color: #999;
 }
 
+.rvadmin .item-status-form {
+    margin-bottom: 12px;
+}
+
+.rvadmin .item-status-form label {
+    margin-right: 10px;
+}
+
 
 a:not(.btn), a:not(.btn):visited, a:not(.btn):hover {
     color:#3D85C6;

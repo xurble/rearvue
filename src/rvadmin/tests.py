@@ -428,3 +428,171 @@ class ModerationViewTests(TestCase):
         self.assertEqual(few, many)
         # One companion query plus its two prefetches.
         self.assertEqual(many - flat, 3)
+
+
+@override_settings(**PAGE_RENDER_SETTINGS)
+class ItemStatusTests(TestCase):
+    def setUp(self):
+        User = get_user_model()
+        self.admin = User.objects.create_superuser(username="admin", password="pw")
+        self.domain = RVDomain.objects.create(name="example.com", owner=self.admin)
+        self.service = RVService.objects.create(name="Blog", type="rss", domain=self.domain)
+        self.held_service = RVService.objects.create(
+            name="Held", type="rss", domain=self.domain, hide_unmoderated=True
+        )
+        self.item = self.make_item(self.service, "1")
+        self.client.force_login(self.admin)
+
+    def make_item(self, service, item_id, **kwargs):
+        return RVItem.objects.create(
+            service=service,
+            domain=service.domain,
+            item_id=item_id,
+            title=f"Post {item_id}",
+            date_created=datetime.date(2026, 8, 30),
+            datetime_created=datetime.datetime(2026, 8, 30, 12, tzinfo=datetime.timezone.utc),
+            **kwargs,
+        )
+
+    def post(self, item, data):
+        return self.client.post(
+            reverse("set_item_status", args=[item.id]),
+            data,
+            HTTP_HOST=self.domain.name,
+            HTTP_REFERER=f"http://{self.domain.name}/back/",
+        )
+
+    def item_page(self, item):
+        url = reverse(
+            "show_item",
+            args=[item.date_created.year, item.date_created.month, item.date_created.day, item.get_slug()],
+        )
+        return self.client.get(url, HTTP_HOST=self.domain.name)
+
+    def test_sets_visibility_and_moderation(self):
+        response = self.post(self.item, {"visibility": "hidden", "moderated": "1"})
+
+        self.assertRedirects(response, f"http://{self.domain.name}/back/", fetch_redirect_response=False)
+        self.item.refresh_from_db()
+        self.assertFalse(self.item.public)
+        self.assertTrue(self.item.moderated)
+
+    def test_unchecked_moderated_clears_it(self):
+        item = self.make_item(self.service, "2", public=False, moderated=True)
+
+        self.post(item, {"visibility": "public"})
+
+        item.refresh_from_db()
+        self.assertTrue(item.public)
+        self.assertFalse(item.moderated)
+
+    def test_missing_or_bad_visibility_changes_nothing(self):
+        for data in ({}, {"visibility": "maybe", "moderated": "1"}):
+            self.post(self.item, data)
+
+            self.item.refresh_from_db()
+            self.assertTrue(self.item.public)
+            self.assertFalse(self.item.moderated)
+
+    def test_item_from_another_domain_is_404(self):
+        other_domain = RVDomain.objects.create(name="other.example", owner=self.admin)
+        foreign = self.make_item(
+            RVService.objects.create(name="Foreign", type="rss", domain=other_domain), "f"
+        )
+
+        response = self.post(foreign, {"visibility": "hidden", "moderated": "1"})
+
+        self.assertEqual(response.status_code, 404)
+        foreign.refresh_from_db()
+        self.assertTrue(foreign.public)
+
+    def test_requires_superuser_and_post(self):
+        user = get_user_model().objects.create_user(username="plain", password="pw")
+        self.client.force_login(user)
+        self.assertEqual(self.post(self.item, {"visibility": "hidden"}).status_code, 403)
+
+        self.client.force_login(self.admin)
+        response = self.client.get(
+            reverse("set_item_status", args=[self.item.id]), HTTP_HOST=self.domain.name
+        )
+        self.assertEqual(response.status_code, 405)
+
+        self.item.refresh_from_db()
+        self.assertTrue(self.item.public)
+
+    def test_item_page_shows_status_and_preselects_controls(self):
+        item = self.make_item(self.held_service, "h", public=True)
+
+        soup = BeautifulSoup(self.item_page(item).content, "html.parser")
+
+        status = " ".join(soup.select_one(".rvadmin .item-status").get_text().split())
+        self.assertEqual(status, "Public · Not moderated · not on the public site: held until moderated")
+        form = soup.select_one("form.item-status-form")
+        self.assertEqual(form["action"], reverse("set_item_status", args=[item.id]))
+        self.assertTrue(form.select_one("input[value=public]").has_attr("checked"))
+        self.assertFalse(form.select_one("input[value=hidden]").has_attr("checked"))
+        # Saving counts as a moderation decision unless the box is unticked.
+        self.assertTrue(form.select_one("input[name=moderated]").has_attr("checked"))
+
+    def test_item_page_status_for_shown_and_hidden_posts(self):
+        shown = self.make_item(self.service, "s", moderated=True)
+        hidden = self.make_item(self.service, "x", public=False, moderated=True)
+
+        def status(item):
+            soup = BeautifulSoup(self.item_page(item).content, "html.parser")
+            return " ".join(soup.select_one(".rvadmin .item-status").get_text().split())
+
+        hidden_unmoderated = self.make_item(self.held_service, "hu", public=False)
+
+        self.assertEqual(status(shown), "Public · Moderated · shown on the public site")
+        self.assertEqual(status(hidden), "Hidden · Moderated · not on the public site")
+        # Hidden wins: moderating it would not publish it, so it is not "held".
+        self.assertEqual(
+            status(hidden_unmoderated), "Hidden · Not moderated · not on the public site"
+        )
+
+    def test_saving_public_with_default_controls_publishes_a_held_post(self):
+        item = self.make_item(self.held_service, "h")
+        soup = BeautifulSoup(self.item_page(item).content, "html.parser")
+        form = soup.select_one("form.item-status-form")
+        data = {"visibility": "public"}
+        if form.select_one("input[name=moderated]").has_attr("checked"):
+            data["moderated"] = "1"
+
+        self.post(item, data)
+
+        self.assertIn(item.id, RVItem.objects.publicly_visible().values_list("id", flat=True))
+
+    def test_saving_bumps_the_revision(self):
+        self.post(self.item, {"visibility": "hidden", "moderated": "1"})
+
+        self.item.refresh_from_db()
+        self.assertEqual(self.item.revision, 2)
+
+    def test_logged_out_post_redirects_to_login_and_changes_nothing(self):
+        self.client.logout()
+
+        response = self.post(self.item, {"visibility": "hidden", "moderated": "1"})
+
+        self.assertEqual(response.status_code, 302)
+        self.assertIn("login", response["Location"])
+        self.item.refresh_from_db()
+        self.assertTrue(self.item.public)
+        self.assertFalse(self.item.moderated)
+
+    def test_without_referer_redirects_to_admin_index(self):
+        response = self.client.post(
+            reverse("set_item_status", args=[self.item.id]),
+            {"visibility": "hidden", "moderated": "1"},
+            HTTP_HOST=self.domain.name,
+        )
+
+        self.assertRedirects(response, reverse("admin_index"), fetch_redirect_response=False)
+
+    def test_item_page_has_no_admin_controls_for_visitors(self):
+        self.client.logout()
+
+        soup = BeautifulSoup(self.item_page(self.item).content, "html.parser")
+
+        self.assertIsNone(soup.select_one(".rvadmin"))
+        self.assertIsNone(soup.select_one("form.item-status-form"))

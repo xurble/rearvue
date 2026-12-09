@@ -6,6 +6,26 @@
     {% if user.is_superuser %}
         <div class="rvadmin link">
             <h4>Admin</h4>
+            <p class="item-status">
+                {% if item.public %}Public{% else %}Hidden{% endif %}
+                &middot; {% if item.moderated %}Moderated{% else %}Not moderated{% endif %}
+                &middot;
+                {% if item.is_publicly_visible %}
+                    shown on the public site
+                {% elif item.public and item.is_held_for_moderation %}
+                    not on the public site: held until moderated
+                {% else %}
+                    not on the public site
+                {% endif %}
+            </p>
+            <form method="POST" action="{% url 'set_item_status' iid=item.id %}" class="item-status-form">
+                {% csrf_token %}
+                <label class="radio-inline"><input type="radio" name="visibility" value="public"{% if item.public %} checked{% endif %}> Public</label>
+                <label class="radio-inline"><input type="radio" name="visibility" value="hidden"{% if not item.public %} checked{% endif %}> Hidden</label>
+                {# Saving here is a moderation decision, as in the queue; untick to send the post back to it. #}
+                <label class="checkbox-inline"><input type="checkbox" name="moderated" value="1" checked> Moderated</label>
+                <button type="submit" class="btn btn-default btn-sm">Save</button>
+            </form>
             <form method="POST" action="{% url 'fix_item' iid=item.id %}" style="display:inline-block;margin-bottom:8px;">
                 {% csrf_token %}
                 <button type="submit" class="btn btn-primary">Fix</button>
