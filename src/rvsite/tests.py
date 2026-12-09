@@ -310,6 +310,17 @@ class ItemMediaRenderingTests(TestCase):
             ],
         )
 
+    def test_media_list_orders_by_primary_key_not_insertion_order(self):
+        def add(pk, media_type):
+            RVMedia.objects.create(pk=pk, item=self.item, media_type=media_type)
+
+        add(30, 1)
+        add(40, 2)
+        add(10, 1)
+        add(20, 3)
+
+        self.assertEqual([m.pk for m in self.item.media_list], [20, 40, 10, 30])
+
     def test_videos_render_as_playable_video_with_sound(self):
         self.add_media(1, "photo.jpg")
         self.add_media(2, "clip.mp4")
