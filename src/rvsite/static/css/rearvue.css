@@ -307,85 +307,11 @@ div.post img {
     margin: 10px auto 10px auto;
 }
 
-div.post img.carousel {
-    margin:0;
-}
-
-a.carousel-control {
-    border-radius:10px;
-}
-
-/*
- * Multi-image slideshows: Bootstrap shows only the active slide, so the
- * slideshow resizes (and the page jumps) whenever images differ in size or
- * aspect ratio. Stack every slide in one grid cell instead, so the slideshow
- * is always as tall as its tallest image at the current width, and hide the
- * inactive slides with visibility (which keeps their space) not display.
- */
-.media-holder .carousel-inner {
-    display: grid;
-}
-
-.media-holder .carousel-inner > .item {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    grid-area: 1 / 1;
-    visibility: hidden;
-}
-
-.media-holder .carousel-inner > .active,
-.media-holder .carousel-inner > .next,
-.media-holder .carousel-inner > .prev {
-    visibility: visible;
-}
-
-/* Keep the incoming slide in the shared cell; Bootstrap's transforms still slide it in. */
-.media-holder .carousel-inner > .next,
-.media-holder .carousel-inner > .prev {
-    position: relative;
-}
-
-.media-holder .carousel-inner > .item > img.carousel,
-.media-holder .carousel-inner > .item > video.carousel {
-    min-width: 0;
+/* Multi-media items show each image and video in turn, down the page. */
+div.post .media-item {
+    display: block;
     max-width: 100%;
-}
-
-/* Bootstrap's prev/next areas run the full slide height and the indicators sit
-   along the bottom, which would swallow clicks on a video's play, scrubber and
-   volume controls. While a video slide is showing, shrink the prev/next areas
-   to a band around the arrows at mid-height (slides are centred vertically, so
-   this stays clear of the control bar whatever the video's aspect ratio) and
-   move the indicators to the top. */
-.media-holder .carousel:has(> .carousel-inner > .item.active > video[controls]) .carousel-control {
-    top: 50%;
-    bottom: auto;
-    height: 60px;
-    margin-top: -30px;
-}
-
-.media-holder .carousel:has(> .carousel-inner > .item.active > video[controls]) .carousel-indicators {
-    top: 10px;
-    bottom: auto;
-}
-
-/* The indicator list is an invisible strip much wider than its dots; let taps
-   between the dots reach the slide (and a video's own controls) beneath it. */
-.media-holder .carousel-indicators {
-    pointer-events: none;
-}
-
-.media-holder .carousel-indicators li {
-    pointer-events: auto;
-}
-
-/* The prev/next areas span the reserved height, so drop Bootstrap's shading
-   rather than darkening the empty space around shorter images. */
-.media-holder .carousel-control.left,
-.media-holder .carousel-control.right {
-    background-image: none;
-    filter: none;
+    margin: 10px auto;
 }
 
 div.fp_links ul {
