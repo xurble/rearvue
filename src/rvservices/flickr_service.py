@@ -16,8 +16,9 @@ from rvservices.results import (
     locked_provider_item,
     log_safe_exception,
     provider_media_pass,
+    stage_provider_media,
 )
-from rvsite.models import RVItem, RVMedia, RVService
+from rvsite.models import RVItem, RVService
 
 logger = logging.getLogger(__name__)
 
@@ -195,11 +196,13 @@ def _mirror_flickr_candidate(client, candidate):
                 exc=exc,
             )
             return OperationResult(failed=1)
+    # MCP took over the item while it was staging; provider_media_pass logged it.
+    return OperationResult()
 
 
 def _mirror_flickr_item(client, item):
     data = json.loads(item.raw_data)
-    media = RVMedia.objects.create(item=item)
+    media = stage_provider_media(item)
 
     if data["media"] == "photo":
         original_url = data["url_o"]
@@ -252,7 +255,6 @@ def _mirror_flickr_item(client, item):
         thumbnail_path = media.make_thumbnail_path(primary_extension)
         media.save(update_fields=["thumbnail"])
         image.save(utils.make_full_path(thumbnail_path))
-    media.save()
 
 
 def _write_media_content(local_path, content):

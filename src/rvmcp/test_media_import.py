@@ -1,11 +1,14 @@
 import base64
 import hashlib
 import io
+import json
 import shutil
 import struct
 import subprocess
 import tempfile
 import threading
+import uuid
+from contextlib import ExitStack
 from datetime import timedelta
 from itertools import count
 from pathlib import Path
@@ -15,25 +18,43 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
+import requests
 from django.conf import settings
 from django.db import DatabaseError, connection, connections, transaction
 from django.test import Client, TransactionTestCase, override_settings
 from django.utils import timezone
+from feeds.models import Enclosure, Post, Source
 from PIL import Image
 from starlette.testclient import TestClient
 
-from rvservices.flickr_service import _upsert_flickr_item
-from rvservices.results import OperationResult, fail_media_replacement, provider_media_pass
+from rvservices.flickr_service import _upsert_flickr_item, mirror_flickr_item
+from rvservices.instagram_graph_service import mirror_instagram
+from rvservices.results import (
+    OperationResult,
+    complete_media_replacement,
+    fail_media_replacement,
+    provider_media_pass,
+    stage_provider_media,
+)
 from rvservices.rss_service import mirror_rss
+from rvservices.twitter_service import _write_media_content as write_twitter_media
 from rvservices.twitter_service import find_twitter_links, mirror_twitter
 from rvsite.management.commands.update_content import Command as UpdateContent
 from rvsite.models import RVDomain, RVItem, RVLink, RVMedia, RVService
 
 from .capabilities import update_media as replace_media
+from .destruction import confirm_delete, preview_delete
 from .jobs import run_one_job
-from .media_import import purge_expired_media_uploads
+from .media_import import _has_durable_files as has_durable_files
+from .media_import import (
+    append_media_upload,
+    begin_media_upload,
+    commit_media_upload,
+    finalize_item_media,
+    purge_expired_media_uploads,
+)
 from .models import MCPClient, MCPMediaChunk, MCPMediaUpload
-from .services import create_item, update_item
+from .services import MCPServiceError, create_item, update_item
 from .tests import MCPTestMixin
 
 
@@ -776,6 +797,432 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
         self.assertEqual(self.item.mirror_state, 0)
         self.assertFalse(RVMedia.objects.filter(item=self.item).exists())
         self.assertEqual(self.provider_files(), [])
+
+    def finalize_current_media(self):
+        """Finalize the item with the manifest an MCP client would read from it now."""
+        item = RVItem.objects.get(pk=self.item.pk)
+        manifest = [
+            {"id": media_id, "revision": revision}
+            for media_id, revision in item.rvmedia_set.order_by("id").values_list("id", "revision")
+        ]
+        self.finalized_manifest = manifest
+        return finalize_item_media(self.client, item.id, item.revision, manifest, f"finish-{uuid.uuid4()}")
+
+    def in_another_connection(self, write):
+        """Run ``write`` on another thread, and so another database connection, and wait."""
+        outcomes = []
+
+        def worker():
+            try:
+                write()
+                outcomes.append("ok")
+            except MCPServiceError as error:
+                outcomes.append(error.as_result()["error"])
+            except Exception as exc:  # noqa: BLE001 - the outcome is the assertion.
+                outcomes.append(f"{type(exc).__name__}: {exc}")
+            finally:
+                connection.close()
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=30)
+        self.assertFalse(thread.is_alive())
+        return outcomes
+
+    def rss_item(self, *hrefs):
+        source = Source.objects.create(feed_url="https://feed.example/rss.xml")
+        post = Post.objects.create(
+            source=source, title="RSS post", body="", found=timezone.now(), created=timezone.now(),
+            guid="rss-post", index=1,
+        )
+        for href in hrefs:
+            Enclosure.objects.create(post=post, href=href, type="image/png")
+        RVItem.objects.filter(pk=self.item.pk).update(raw_data=str(post.id))
+        self.item.refresh_from_db()
+
+    def legacy_media(self):
+        """A durable provider row already on the item before the pass runs."""
+        paths = {field: f"media/legacy/previous-{field}.png" for field in ("original_media", "primary_media", "thumbnail")}
+        for path in paths.values():
+            (self.storage / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.storage / path).write_bytes(self.png)
+        return RVMedia.objects.create(item=self.item, media_type=1, **paths)
+
+    def assert_finalized_with(self, media):
+        self.item.refresh_from_db()
+        self.assertTrue(self.item.mcp_media_completed)
+        self.assertEqual(self.item.mirror_state, 2)
+        self.assertEqual(list(self.item.rvmedia_set.order_by("id")), media)
+        for row in media:
+            for path in (row.original_media, row.primary_media, row.thumbnail):
+                self.assertTrue((self.storage / path).is_file(), path)
+
+    def test_finalize_after_the_last_staged_row_keeps_the_finalized_media(self):
+        finalized = []
+        real_complete = complete_media_replacement
+
+        def complete(claim, **kwargs):
+            # The pass has staged and written everything; MCP finalizes before it publishes.
+            finalized.extend(self.in_another_connection(self.finalize_current_media))
+            return real_complete(claim, **kwargs)
+
+        response = SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+        with (
+            patch("rvservices.twitter_service.utils.get_public_url", return_value=response),
+            patch("rvservices.twitter_service.complete_media_replacement", side_effect=complete),
+            self.assertLogs("rvservices.results", level="INFO") as logs,
+        ):
+            result = mirror_twitter(specific_item=self.item)
+
+        self.assertEqual(finalized, ["ok"])
+        self.assertEqual(result, OperationResult())
+        self.assertIn("superseded", "\n".join(logs.output))
+        staged = list(RVMedia.objects.filter(item=self.item))
+        self.assertEqual(len(staged), 1)
+        self.assert_finalized_with(staged)
+
+    def test_finalize_between_staged_rows_keeps_the_finalized_media(self):
+        self.rss_item("https://cdn.example/one.png", "https://cdn.example/two.png")
+        finalized = []
+        calls = count()
+
+        def fetch(*_args, **_kwargs):
+            # RSS fetches each enclosure before staging its row: the first row is complete.
+            if next(calls) == 1:
+                finalized.extend(self.in_another_connection(self.finalize_current_media))
+            return SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+
+        with (
+            patch("rvservices.rss_service.utils.get_public_url", side_effect=fetch),
+            self.assertLogs("rvservices.results", level="INFO") as logs,
+        ):
+            result = mirror_rss(specific_item=self.item)
+
+        self.assertEqual(finalized, ["ok"])
+        self.assertEqual(result, OperationResult())
+        self.assertIn("superseded", "\n".join(logs.output))
+        first = list(RVMedia.objects.filter(item=self.item))
+        self.assertEqual(len(first), 1)
+        self.assert_finalized_with(first)
+        # The pass staged nothing after the finalize, so it left no files behind either.
+        self.assertEqual(
+            self.provider_files(),
+            sorted({self.storage / first[0].original_media, self.storage / first[0].thumbnail}),
+        )
+
+    def test_finalize_before_anything_is_staged_stops_the_pass(self):
+        previous = self.legacy_media()
+        self.rss_item("https://cdn.example/one.png")
+        finalized = []
+
+        def fetch(*_args, **_kwargs):
+            finalized.extend(self.in_another_connection(self.finalize_current_media))
+            return SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+
+        with (
+            patch("rvservices.rss_service.utils.get_public_url", side_effect=fetch),
+            self.assertLogs("rvservices.results", level="INFO") as logs,
+        ):
+            result = mirror_rss(specific_item=self.item)
+
+        self.assertEqual(finalized, ["ok"])
+        self.assertEqual(result, OperationResult())
+        self.assertIn("superseded", "\n".join(logs.output))
+        self.assert_finalized_with([previous])
+        self.assertEqual(
+            self.provider_files(),
+            sorted(self.storage / f"media/legacy/previous-{field}.png" for field in ("original_media", "primary_media", "thumbnail")),
+        )
+
+    def test_a_pass_that_fails_after_a_finalize_keeps_the_finalized_media(self):
+        self.rss_item("https://cdn.example/one.png", "https://cdn.example/two.png")
+        finalized = []
+        calls = count()
+
+        def fetch(*_args, **_kwargs):
+            if next(calls) == 1:
+                finalized.extend(self.in_another_connection(self.finalize_current_media))
+                raise requests.ConnectionError("provider went away")
+            return SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+
+        with (
+            patch("rvservices.rss_service.utils.get_public_url", side_effect=fetch),
+            self.assertLogs("rvservices.rss_service", level="ERROR"),
+        ):
+            result = mirror_rss(specific_item=self.item)
+
+        self.assertEqual(finalized, ["ok"])
+        self.assertEqual(result, OperationResult(failed=1))
+        first = list(RVMedia.objects.filter(item=self.item))
+        self.assertEqual(len(first), 1)
+        self.assert_finalized_with(first)
+
+    def test_finalize_while_a_row_is_still_staging_is_refused_as_retryable(self):
+        finalized = []
+
+        def fetch(*_args, **_kwargs):
+            # Twitter stages the row before downloading into it, so it has no files yet.
+            if not finalized:
+                finalized.extend(self.in_another_connection(self.finalize_current_media))
+            return SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+
+        with patch("rvservices.twitter_service.utils.get_public_url", side_effect=fetch):
+            result = mirror_twitter(specific_item=self.item)
+
+        self.assertEqual(len(finalized), 1)
+        self.assertEqual((finalized[0]["code"], finalized[0]["retryable"]), ("media_incomplete", True))
+        self.assertEqual(result, OperationResult(processed=1))
+        self.item.refresh_from_db()
+        self.assertEqual((self.item.mcp_media_completed, self.item.mirror_state), (False, 1))
+        self.assertEqual(RVMedia.objects.filter(item=self.item).count(), 1)
+
+    def finalize_before_staging(self, module, *, at_call):
+        """Patch ``module``'s staging so a finalize commits just before staging call ``at_call``."""
+        finalized = []
+        calls = count()
+
+        def stage(item):
+            if next(calls) == at_call:
+                finalized.extend(self.in_another_connection(self.finalize_current_media))
+            return stage_provider_media(item)
+
+        return patch(f"{module}.stage_provider_media", side_effect=stage), finalized
+
+    def test_a_flickr_pass_superseded_before_staging_reports_an_empty_result(self):
+        previous = self.legacy_media()
+        raw_data = {"media": "photo", "url_o": "https://cdn.example/o.png", "url_l": "https://cdn.example/l.png"}
+        RVItem.objects.filter(pk=self.item.pk).update(raw_data=json.dumps(raw_data))
+        self.item.refresh_from_db()
+        staging, finalized = self.finalize_before_staging("rvservices.flickr_service", at_call=0)
+        response = SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+
+        with (
+            patch("rvservices.flickr_service._flickr_client", return_value=SimpleNamespace()),
+            patch("rvservices.flickr_service.utils.get_public_url", return_value=response),
+            staging,
+            self.assertLogs("rvservices.results", level="INFO") as logs,
+        ):
+            result = mirror_flickr_item(self.item)
+
+        self.assertEqual(finalized, ["ok"])
+        self.assertIsInstance(result, OperationResult)
+        self.assertEqual(result, OperationResult())
+        self.assertIn("superseded", "\n".join(logs.output))
+        self.assert_finalized_with([previous])
+
+    def test_finalize_between_instagram_carousel_children_keeps_the_finalized_child(self):
+        children = [{"media_type": "IMAGE", "media_url": f"https://cdn.example/{name}.jpg"} for name in ("one", "two")]
+        raw_data = {"media_type": "CAROUSEL_ALBUM", "children": {"data": children}}
+        RVItem.objects.filter(pk=self.item.pk).update(raw_data=json.dumps(raw_data))
+        self.item.refresh_from_db()
+        staging, finalized = self.finalize_before_staging("rvservices.instagram_graph_service", at_call=1)
+
+        with (
+            patch("rvservices.instagram_graph_service._download_binary", return_value=self.png),
+            staging,
+            self.assertLogs("rvservices.results", level="INFO") as logs,
+        ):
+            result = mirror_instagram(specific_item=self.item)
+
+        self.assertEqual(finalized, ["ok"])
+        self.assertEqual(result, OperationResult())
+        self.assertIn("superseded", "\n".join(logs.output))
+        first = list(RVMedia.objects.filter(item=self.item))
+        self.assertEqual(len(first), 1)
+        self.assert_finalized_with(first)
+        self.assertEqual(self.finalized_manifest, [{"id": first[0].id, "revision": first[0].revision}])
+
+    def test_a_row_finalized_as_soon_as_it_is_complete_is_not_written_again(self):
+        video = {
+            "type": "video",
+            "media_url_https": "https://cdn.example/poster.png",
+            "video_info": {"variants": [{"content_type": "video/mp4", "url": "https://cdn.example/v.mp4", "bitrate": 1}]},
+        }
+        RVItem.objects.filter(pk=self.item.pk).update(raw_data=json.dumps({"extended_entities": {"media": [video]}}))
+        self.item.refresh_from_db()
+        finalized = []
+        writes = count()
+
+        def write(path, content):
+            written = write_twitter_media(path, content)
+            if next(writes) == 1:
+                # The poster is written: the row now passes finalization.
+                finalized.extend(self.in_another_connection(self.finalize_current_media))
+            return written
+
+        response = SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+        with (
+            patch("rvservices.twitter_service.utils.get_public_url", return_value=response),
+            patch("rvservices.twitter_service._write_media_content", side_effect=write),
+            self.assertLogs("rvservices.results", level="INFO"),
+        ):
+            result = mirror_twitter(specific_item=self.item)
+
+        self.assertEqual(finalized, ["ok"])
+        self.assertEqual(result, OperationResult())
+        row = RVMedia.objects.get(item=self.item)
+        self.assertEqual(self.finalized_manifest, [{"id": row.id, "revision": row.revision}])
+        self.assert_finalized_with([row])
+
+    def assert_no_write_once_finalizable(self, raw_data, mirror, *patches):
+        """Mirror the item and fail if a writer saves a row whose stored state already finalizes.
+
+        A finalize may accept a row as soon as it passes validation, so any later save would
+        move its revision past the finalized manifest or undo an MCP replacement.
+        """
+        RVItem.objects.filter(pk=self.item.pk).update(raw_data=json.dumps(raw_data))
+        self.item.refresh_from_db()
+        late_writes = []
+        real_save = RVMedia.save
+
+        def save(media, *args, **kwargs):
+            if not media._state.adding:
+                stored = RVMedia.objects.filter(pk=media.pk).first()
+                if stored is not None and has_durable_files(stored):
+                    late_writes.append((media.pk, kwargs.get("update_fields")))
+            return real_save(media, *args, **kwargs)
+
+        with ExitStack() as stack:
+            for active in (*patches, patch.object(RVMedia, "save", save)):
+                stack.enter_context(active)
+            result = mirror()
+
+        self.assertEqual(result, OperationResult(processed=1))
+        rows = list(RVMedia.objects.filter(item=self.item))
+        # The guard means something only if the pass did produce finalizable rows.
+        self.assertTrue(rows)
+        self.assertTrue(all(has_durable_files(row) for row in rows))
+        self.assertEqual(late_writes, [])
+
+    def fake_fetch(self, module):
+        response = SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+        return patch(f"{module}.utils.get_public_url", return_value=response)
+
+    def test_twitter_writers_leave_a_finalizable_row_alone(self):
+        poster = "https://cdn.example/poster.png"
+        variants = [{"content_type": "video/mp4", "url": "https://cdn.example/v.mp4", "bitrate": 1}]
+        for media in (
+            {"type": "photo", "media_url_https": "https://cdn.example/photo.png"},
+            {"type": "video", "media_url_https": poster, "video_info": {"variants": variants}},
+        ):
+            with self.subTest(media["type"]):
+                RVMedia.objects.filter(item=self.item).delete()
+                RVItem.objects.filter(pk=self.item.pk).update(mirror_state=0)
+                self.assert_no_write_once_finalizable(
+                    {"extended_entities": {"media": [media]}},
+                    lambda: mirror_twitter(specific_item=self.item),
+                    self.fake_fetch("rvservices.twitter_service"),
+                )
+
+    def test_rss_image_writer_leaves_a_finalizable_row_alone(self):
+        self.rss_item("https://cdn.example/one.png")
+        self.assert_no_write_once_finalizable(
+            int(self.item.raw_data), lambda: mirror_rss(specific_item=self.item), self.fake_fetch("rvservices.rss_service"),
+        )
+
+    def test_rss_video_enclosures_store_their_media_type(self):
+        # mirror_rss passes only image/* and video/* enclosures on, so only video/* types
+        # reach the non-image branch; a medium of "image" marks an autoplaying video.
+        self.rss_item()
+        post_id = int(self.item.raw_data)
+        for medium, media_type in ((None, 2), ("video", 2), ("image", 3)):
+            with self.subTest(medium=medium):
+                Enclosure.objects.filter(post_id=post_id).delete()
+                Enclosure.objects.create(post_id=post_id, href="https://cdn.example/clip.mp4", type="video/mp4", medium=medium)
+                RVMedia.objects.filter(item=self.item).delete()
+                RVItem.objects.filter(pk=self.item.pk).update(mirror_state=0)
+
+                with self.fake_fetch("rvservices.rss_service"):
+                    self.assertEqual(mirror_rss(specific_item=self.item), OperationResult(processed=1))
+
+                # Re-read from the database: only the stored value proves the write happened.
+                self.assertEqual(list(RVMedia.objects.filter(item=self.item).values_list("media_type", flat=True)), [media_type])
+
+    def test_flickr_writers_leave_a_finalizable_row_alone(self):
+        sizes = {"sizes": {"size": [{"label": "Video Original", "source": "https://cdn.example/v.mp4"}]}}
+        client = SimpleNamespace(photos=SimpleNamespace(getSizes=lambda **_kwargs: sizes))
+        for kind in ("photo", "video"):
+            with self.subTest(kind):
+                RVMedia.objects.filter(item=self.item).delete()
+                RVItem.objects.filter(pk=self.item.pk).update(mirror_state=0)
+                self.assert_no_write_once_finalizable(
+                    {"media": kind, "url_o": "https://cdn.example/o.png", "url_l": "https://cdn.example/l.png"},
+                    lambda: mirror_flickr_item(self.item),
+                    patch("rvservices.flickr_service._flickr_client", return_value=client),
+                    self.fake_fetch("rvservices.flickr_service"),
+                )
+
+    def test_instagram_writers_leave_a_finalizable_row_alone(self):
+        children = [
+            {"media_type": "IMAGE", "media_url": "https://cdn.example/one.jpg"},
+            {"media_type": "VIDEO", "media_url": "https://cdn.example/two.mp4", "thumbnail_url": "https://cdn.example/two.jpg"},
+        ]
+        self.assert_no_write_once_finalizable(
+            {"media_type": "CAROUSEL_ALBUM", "children": {"data": children}},
+            lambda: mirror_instagram(specific_item=self.item),
+            patch("rvservices.instagram_graph_service._download_binary", return_value=self.png),
+        )
+
+    def test_a_completed_item_still_loses_the_files_of_staged_rows_that_are_gone(self):
+        def write(media, **paths):
+            for path in paths.values():
+                (self.storage / path).parent.mkdir(parents=True, exist_ok=True)
+                (self.storage / path).write_bytes(self.png)
+            for field, path in paths.items():
+                setattr(media, field, path)
+            media.media_type = 1
+            media.save(update_fields=["media_type", *paths])
+
+        with provider_media_pass(self.item) as claim:
+            gone = stage_provider_media(self.item)
+            write(gone, original_media="media/staged/gone.png")
+            kept = stage_provider_media(self.item)
+            write(kept, **{field: f"media/staged/kept-{field}.png" for field in ("original_media", "primary_media", "thumbnail")})
+            # Another pass's publish replaced the item's media and deleted this pass's row.
+            RVMedia.objects.filter(pk=gone.pk).delete()
+            self.assertEqual(self.in_another_connection(self.finalize_current_media), ["ok"])
+            with self.assertLogs("rvservices.results", level="INFO"):
+                self.assertFalse(complete_media_replacement(claim))
+
+        self.assertFalse((self.storage / "media/staged/gone.png").exists())
+        self.assert_finalized_with([RVMedia.objects.get(pk=kept.pk)])
+
+    def empty_provider_record(self):
+        """A durable row, plus an empty one such as a crashed provider pass leaves."""
+        previous = self.legacy_media()
+        empty = RVMedia.objects.create(item=self.item)
+        with self.assertRaises(MCPServiceError) as raised:
+            self.finalize_current_media()
+        error = raised.exception.as_result()["error"]
+        self.assertEqual(
+            (error["code"], error["retryable"], error["details"]),
+            ("media_incomplete", True, {"media_id": empty.id}),
+        )
+        return previous, empty
+
+    def test_an_empty_provider_record_can_be_replaced_by_upload_before_finalizing(self):
+        previous, empty = self.empty_provider_record()
+        sha256 = hashlib.sha256(self.png).hexdigest()
+        upload = begin_media_upload(
+            self.client, self.item.id, len(self.png), sha256, media_id=empty.id, expected_revision=empty.revision,
+        )
+        append_media_upload(self.client, upload["upload_id"], 0, base64.b64encode(self.png).decode())
+        commit_media_upload(self.client, upload["upload_id"])
+
+        self.finalize_current_media()
+        empty.refresh_from_db()
+        self.assertEqual(empty.mcp_content_sha256, sha256)
+        self.item.refresh_from_db()
+        self.assertTrue(self.item.mcp_media_completed)
+        self.assertEqual(list(self.item.rvmedia_set.order_by("id")), [previous, empty])
+
+    def test_an_empty_provider_record_can_be_deleted_before_finalizing(self):
+        previous, empty = self.empty_provider_record()
+        preview = preview_delete(self.client, self.domain.id, "media", [empty.id])
+        confirm_delete(self.client, preview["id"], preview["confirmation_token"])
+
+        self.finalize_current_media()
+        self.assert_finalized_with([previous])
 
     def test_staged_files_are_removed_when_a_caller_transaction_rolls_back(self):
         with transaction.atomic():

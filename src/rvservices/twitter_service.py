@@ -17,9 +17,10 @@ from rvservices.results import (
     log_safe_exception,
     provider_media_pass,
     publish_provider_item,
+    stage_provider_media,
 )
 from rvsite.captions import sanitize_caption_html
-from rvsite.models import RVItem, RVMedia
+from rvsite.models import RVItem
 
 logger = logging.getLogger(__name__)
 
@@ -265,7 +266,7 @@ def mirror_twitter(specific_item=None):
 
 
 def _mirror_twitter_media(item, media_data):
-    media = RVMedia.objects.create(item=item)
+    media = stage_provider_media(item)
     media_type = media_data["type"]
 
     if media_type == "photo":
@@ -329,8 +330,6 @@ def _mirror_twitter_media(item, media_data):
         _write_media_content(thumbnail_path, thumbnail.content)
     else:
         raise ValueError("Unsupported Twitter media type")
-
-    media.save()
 
 
 def _write_media_content(local_path, content):
