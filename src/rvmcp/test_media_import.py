@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import uuid
+from contextlib import ExitStack
 from datetime import timedelta
 from itertools import count
 from pathlib import Path
@@ -44,6 +45,7 @@ from rvsite.models import RVDomain, RVItem, RVLink, RVMedia, RVService
 from .capabilities import update_media as replace_media
 from .destruction import confirm_delete, preview_delete
 from .jobs import run_one_job
+from .media_import import _has_durable_files as has_durable_files
 from .media_import import (
     append_media_upload,
     begin_media_upload,
@@ -1061,6 +1063,87 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
         row = RVMedia.objects.get(item=self.item)
         self.assertEqual(self.finalized_manifest, [{"id": row.id, "revision": row.revision}])
         self.assert_finalized_with([row])
+
+    def assert_no_write_once_finalizable(self, raw_data, mirror, *patches):
+        """Mirror the item and fail if a writer saves a row whose stored state already finalizes.
+
+        A finalize may accept a row as soon as it passes validation, so any later save would
+        move its revision past the finalized manifest or undo an MCP replacement.
+        """
+        RVItem.objects.filter(pk=self.item.pk).update(raw_data=json.dumps(raw_data))
+        self.item.refresh_from_db()
+        late_writes = []
+        real_save = RVMedia.save
+
+        def save(media, *args, **kwargs):
+            if not media._state.adding:
+                stored = RVMedia.objects.filter(pk=media.pk).first()
+                if stored is not None and has_durable_files(stored):
+                    late_writes.append((media.pk, kwargs.get("update_fields")))
+            return real_save(media, *args, **kwargs)
+
+        with ExitStack() as stack:
+            for active in (*patches, patch.object(RVMedia, "save", save)):
+                stack.enter_context(active)
+            result = mirror()
+
+        self.assertEqual(result, OperationResult(processed=1))
+        rows = list(RVMedia.objects.filter(item=self.item))
+        # The guard means something only if the pass did produce finalizable rows.
+        self.assertTrue(rows)
+        self.assertTrue(all(has_durable_files(row) for row in rows))
+        self.assertEqual(late_writes, [])
+
+    def fake_fetch(self, module):
+        response = SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+        return patch(f"{module}.utils.get_public_url", return_value=response)
+
+    def test_twitter_writers_leave_a_finalizable_row_alone(self):
+        poster = "https://cdn.example/poster.png"
+        variants = [{"content_type": "video/mp4", "url": "https://cdn.example/v.mp4", "bitrate": 1}]
+        for media in (
+            {"type": "photo", "media_url_https": "https://cdn.example/photo.png"},
+            {"type": "video", "media_url_https": poster, "video_info": {"variants": variants}},
+        ):
+            with self.subTest(media["type"]):
+                RVMedia.objects.filter(item=self.item).delete()
+                RVItem.objects.filter(pk=self.item.pk).update(mirror_state=0)
+                self.assert_no_write_once_finalizable(
+                    {"extended_entities": {"media": [media]}},
+                    lambda: mirror_twitter(specific_item=self.item),
+                    self.fake_fetch("rvservices.twitter_service"),
+                )
+
+    def test_rss_image_writer_leaves_a_finalizable_row_alone(self):
+        self.rss_item("https://cdn.example/one.png")
+        self.assert_no_write_once_finalizable(
+            int(self.item.raw_data), lambda: mirror_rss(specific_item=self.item), self.fake_fetch("rvservices.rss_service"),
+        )
+
+    def test_flickr_writers_leave_a_finalizable_row_alone(self):
+        sizes = {"sizes": {"size": [{"label": "Video Original", "source": "https://cdn.example/v.mp4"}]}}
+        client = SimpleNamespace(photos=SimpleNamespace(getSizes=lambda **_kwargs: sizes))
+        for kind in ("photo", "video"):
+            with self.subTest(kind):
+                RVMedia.objects.filter(item=self.item).delete()
+                RVItem.objects.filter(pk=self.item.pk).update(mirror_state=0)
+                self.assert_no_write_once_finalizable(
+                    {"media": kind, "url_o": "https://cdn.example/o.png", "url_l": "https://cdn.example/l.png"},
+                    lambda: mirror_flickr_item(self.item),
+                    patch("rvservices.flickr_service._flickr_client", return_value=client),
+                    self.fake_fetch("rvservices.flickr_service"),
+                )
+
+    def test_instagram_writers_leave_a_finalizable_row_alone(self):
+        children = [
+            {"media_type": "IMAGE", "media_url": "https://cdn.example/one.jpg"},
+            {"media_type": "VIDEO", "media_url": "https://cdn.example/two.mp4", "thumbnail_url": "https://cdn.example/two.jpg"},
+        ]
+        self.assert_no_write_once_finalizable(
+            {"media_type": "CAROUSEL_ALBUM", "children": {"data": children}},
+            lambda: mirror_instagram(specific_item=self.item),
+            patch("rvservices.instagram_graph_service._download_binary", return_value=self.png),
+        )
 
     def test_a_completed_item_still_loses_the_files_of_staged_rows_that_are_gone(self):
         def write(media, **paths):
