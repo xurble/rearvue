@@ -172,6 +172,40 @@ class ArchiveDateTests(TestCase):
                 response = self.client.get(path, HTTP_HOST="example.com")
                 self.assertEqual(response.status_code, 200)
 
+    def test_item_url_with_invalid_month_and_unknown_slug_returns_404(self):
+        self.client.raise_request_exception = False
+        for path in ("/rv/2024/13/1/some-slug/", "/rv/2024/99/1/some-slug/"):
+            with self.subTest(path=path):
+                response = self.client.get(path, HTTP_HOST="example.com")
+                self.assertEqual(response.status_code, 404)
+
+    def test_item_url_with_invalid_month_redirects_to_the_item(self):
+        domain = RVDomain.objects.get(name="example.com")
+        service = RVService.objects.create(
+            name="Example feed",
+            domain=domain,
+            type=RVService.Type.RSS,
+            last_checked=datetime(2026, 8, 30, tzinfo=UTC),
+        )
+        item = RVItem(
+            service=service,
+            domain=domain,
+            item_id="example-item",
+            date_created=date(2026, 8, 30),
+            datetime_created=datetime(2026, 8, 30, 12, tzinfo=UTC),
+        )
+        item.save()
+        self.client.force_login(domain.owner)
+
+        response = self.client.get(f"/rv/2026/13/30/{item.get_slug()}/", HTTP_HOST="example.com")
+
+        self.assertRedirects(
+            response,
+            f"/rv/2026/8/30/{item.get_slug()}/",
+            status_code=301,
+            fetch_redirect_response=False,
+        )
+
     def test_boundary_months_render_only_available_navigation(self):
         first = self.client.get("/rv/1/1/", HTTP_HOST="example.com")
         self.assertContains(first, "/rv/1/2/")
