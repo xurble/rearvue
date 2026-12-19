@@ -331,8 +331,6 @@ def _mirror_twitter_media(item, media_data):
     else:
         raise ValueError("Unsupported Twitter media type")
 
-    media.save()
-
 
 def _write_media_content(local_path, content):
     return utils.write_media_content(local_path, content)

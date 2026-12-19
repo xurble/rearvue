@@ -187,8 +187,7 @@ def _mirror_rss_enclosure(item, enclosure):
             image.save(utils.make_full_path(thumbnail_path))
     else:
         media.media_type = 3 if enclosure.medium == "image" else 2
-
-    media.save()
+        media.save(update_fields=["media_type"])
 
 
 def find_rss_links(specific_item=None):

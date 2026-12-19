@@ -255,7 +255,6 @@ def _mirror_flickr_item(client, item):
         thumbnail_path = media.make_thumbnail_path(primary_extension)
         media.save(update_fields=["thumbnail"])
         image.save(utils.make_full_path(thumbnail_path))
-    media.save()
 
 
 def _write_media_content(local_path, content):

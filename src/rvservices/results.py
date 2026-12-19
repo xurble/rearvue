@@ -142,6 +142,10 @@ def stage_provider_media(item) -> RVMedia:
     finalization lists every current row, so every staged row that exists once the item is
     completed belongs to the finalized manifest. Raises ``ProviderPassSuperseded`` when MCP
     imported or completed media after the claim. Outside a pass this is a plain create.
+
+    Writers must not write a row again once its fields and files are complete enough to
+    pass finalization: a finalize may already have accepted it, and a later save would
+    change its revision or undo an MCP replacement.
     """
     claim = _active_media_pass.get()
     if claim is None or claim.item_id != item.pk:
@@ -258,24 +262,25 @@ def _discard_staged_media(claim) -> None:
     with transaction.atomic():
         # Lock the item first, in the same order as MCP finalization.
         item = _lock_item(claim.model, claim.item_id)
-        if item is not None and item.mcp_media_completed:
-            logger.info(
-                "Keeping provider-staged media finalized by MCP item_id=%s media_ids=%s",
-                claim.item_id,
-                sorted(row.pk for row in staged),
-            )
-            return
+        completed = item is not None and item.mcp_media_completed
         current = {
             row.pk: row
             for row in RVMedia.objects.select_for_update().filter(pk__in=[row.pk for row in staged])
         }
-        # MCP may have replaced a staged row in place; that row and its files are MCP's now.
         # A row another pass already deleted leaves files named after it that nothing uses.
+        # MCP may have replaced a staged row in place; that row and its files are MCP's now.
+        # Once MCP completed the item, every staged row that still exists is finalized media.
         discarded = [
             current.get(row.pk, row)
             for row in staged
-            if row.pk not in current or not current[row.pk].mcp_content_sha256
+            if row.pk not in current or not (completed or current[row.pk].mcp_content_sha256)
         ]
+        if completed and current:
+            logger.info(
+                "Keeping provider-staged media finalized by MCP item_id=%s media_ids=%s",
+                claim.item_id,
+                sorted(current),
+            )
         RVMedia.objects.filter(pk__in=[row.pk for row in discarded]).delete()
         transaction.on_commit(partial(_remove_media_files, claim.item_id, discarded))
 
