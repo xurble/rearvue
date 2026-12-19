@@ -65,7 +65,7 @@ Install production dependencies from `src/requirements.txt`. Contributors can in
 
 RearVue includes a disabled-by-default authenticated MCP server for normalized archive reads, search, and item writes. It requires the ASGI entry point plus explicit client scopes and domain grants. See [the MCP contract and deployment guide](docs/MCP.md) for security settings, schemas, limits, and examples, and [the production ASGI templates](deploy/README.md) for Cloudflare, Nginx, Gunicorn, and systemd configuration.
 
-The MCP server also lets you mirror sources that RearVue cannot fetch from itself: services it has no built-in integration for, or platforms that lack a usable API, such as TikTok or Facebook. The MCP client supplies the posts and their media (for example, from the platform's own data export), attaching them to a service in the domain; RearVue then stores and serves them like any other archive item.
+The MCP server also lets you mirror sources that RearVue cannot fetch from itself: services it has no built-in integration for, or platforms that lack a usable API, such as TikTok or Facebook. The MCP client supplies the posts and their media (for example, from the platform's own data export); RearVue then stores and serves them like any other archive item. Items must belong to a service, and MCP can only create services of the built-in types (`rss`, `twitter`, `flickr`, `instagram`), whose type cannot change later. Create one with `live` set to false so the built-in sync and mirror jobs leave it alone, then follow [the import workflow](docs/MCP.md#import-or-repair-an-item-with-media).
 
 ---
 
