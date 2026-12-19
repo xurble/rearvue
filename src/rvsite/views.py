@@ -1,3 +1,6 @@
+from calendar import monthrange
+
+from django.http import Http404
 from django.shortcuts import render, get_object_or_404
 from django.http.response import HttpResponsePermanentRedirect
 from django.urls import reverse
@@ -11,6 +14,13 @@ from rearvue.utils import sample_of
 from rearvue.utils import MONTH_LIST
 
 from .models import RVItem
+
+
+def _archive_date(year, month=1, day=1):
+    try:
+        return datetime.date(year, month, day)
+    except (ValueError, OverflowError) as exc:
+        raise Http404("Invalid archive date") from exc
 
 
 def _public_items(request):
@@ -61,8 +71,8 @@ def summary(request):
 @page
 def show_year(request, year):
 
-    start_date = datetime.date(year=int(year), month=1, day=1)
-    end_date = datetime.date(year=int(year), month=12, day=31)
+    start_date = _archive_date(year)
+    end_date = start_date.replace(month=12, day=31)
 
     items = _viewable_items(request).filter(
         date_created__gte=start_date,
@@ -90,13 +100,13 @@ def show_year(request, year):
 @page
 def show_month(request, year, month):
 
-    start_date = datetime.date(year=int(year), month=int(month), day=1)
-    end_date = start_date + relativedelta(months=1)
+    start_date = _archive_date(year, month)
+    end_date = start_date.replace(day=monthrange(year, month)[1])
 
     items = list(
         _viewable_items(request).filter(
             date_created__gte=start_date,
-            date_created__lt=end_date,
+            date_created__lte=end_date,
             mirror_state__gte=1,
         ).order_by("datetime_created")
     )
@@ -106,8 +116,10 @@ def show_month(request, year, month):
     request.vals["month"] = month
     request.vals["year"] = year
     request.vals["items"] = items
-    request.vals["next"] = start_date + relativedelta(months=1)
-    request.vals["prev"] = start_date - relativedelta(months=1)
+    if end_date < datetime.date.max:
+        request.vals["next"] = end_date + datetime.timedelta(days=1)
+    if start_date > datetime.date.min:
+        request.vals["prev"] = start_date - relativedelta(months=1)
 
     return render(request, "rvsite/month.html", request.vals)
 
@@ -115,13 +127,13 @@ def show_month(request, year, month):
 @page
 def show_day(request, year, month, day):
 
+    the_date = _archive_date(year, month, day)
     request.vals["month_name"] = MONTH_LIST[int(month)]
 
     request.vals["month"] = month
     request.vals["year"] = year
     request.vals["day"] = day
 
-    the_date = datetime.date(year=int(year), month=int(month), day=int(day))
 
     items = _viewable_items(request).filter(
         date_created=the_date,
