@@ -160,8 +160,6 @@ def show_day(request, year, month, day):
 @page
 def show_item(request, year, month, day, slug):
 
-    request.vals["month_name"] = MONTH_LIST[int(month)]
-
     request.vals["month"] = month
     request.vals["year"] = year
     request.vals["day"] = day
@@ -191,6 +189,8 @@ def show_item(request, year, month, day, slug):
             )
         )
 
+    # Set only after the redirect above, so the month in the URL is the item's own month (1 to 12).
+    request.vals["month_name"] = MONTH_LIST[m]
     request.vals["item"] = item
 
     other_items_rs = (
