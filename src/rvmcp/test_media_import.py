@@ -1120,6 +1120,24 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
             int(self.item.raw_data), lambda: mirror_rss(specific_item=self.item), self.fake_fetch("rvservices.rss_service"),
         )
 
+    def test_rss_video_enclosures_store_their_media_type(self):
+        # mirror_rss passes only image/* and video/* enclosures on, so only video/* types
+        # reach the non-image branch; a medium of "image" marks an autoplaying video.
+        self.rss_item()
+        post_id = int(self.item.raw_data)
+        for medium, media_type in ((None, 2), ("video", 2), ("image", 3)):
+            with self.subTest(medium=medium):
+                Enclosure.objects.filter(post_id=post_id).delete()
+                Enclosure.objects.create(post_id=post_id, href="https://cdn.example/clip.mp4", type="video/mp4", medium=medium)
+                RVMedia.objects.filter(item=self.item).delete()
+                RVItem.objects.filter(pk=self.item.pk).update(mirror_state=0)
+
+                with self.fake_fetch("rvservices.rss_service"):
+                    self.assertEqual(mirror_rss(specific_item=self.item), OperationResult(processed=1))
+
+                # Re-read from the database: only the stored value proves the write happened.
+                self.assertEqual(list(RVMedia.objects.filter(item=self.item).values_list("media_type", flat=True)), [media_type])
+
     def test_flickr_writers_leave_a_finalizable_row_alone(self):
         sizes = {"sizes": {"size": [{"label": "Video Original", "source": "https://cdn.example/v.mp4"}]}}
         client = SimpleNamespace(photos=SimpleNamespace(getSizes=lambda **_kwargs: sizes))
