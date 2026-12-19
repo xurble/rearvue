@@ -130,6 +130,35 @@ def publish_provider_item(claim):
         yield item if item is not None and claim.holds(item) else None
 
 
+class ProviderPassSuperseded(Exception):
+    """MCP took over the item's media while a provider pass was still staging."""
+
+
+def stage_provider_media(item) -> RVMedia:
+    """Create a media row for the active provider pass, unless MCP has taken over the item.
+
+    The check and the insert share one short item lock, the same lock MCP finalization
+    takes. A staged row therefore exists before a finalize commits or not at all, and
+    finalization lists every current row, so every staged row that exists once the item is
+    completed belongs to the finalized manifest. Raises ``ProviderPassSuperseded`` when MCP
+    imported or completed media after the claim. Outside a pass this is a plain create.
+    """
+    claim = _active_media_pass.get()
+    if claim is None or claim.item_id != item.pk:
+        return RVMedia.objects.create(item=item)
+    with transaction.atomic():
+        current = _lock_item(claim.model, claim.item_id)
+        if current is None or not _provider_may_write(
+            current, protect_imported_media=claim.protect_imported_media, allow_completed=claim.allow_completed
+        ):
+            raise ProviderPassSuperseded
+        return RVMedia.objects.create(item=item)
+
+
+def _log_superseded(claim) -> None:
+    logger.info("Provider media pass superseded item_id=%s", claim.item_id)
+
+
 _active_media_pass = ContextVar("rvservices_active_media_pass", default=None)
 
 
@@ -148,8 +177,10 @@ def provider_media_pass(candidate):
 
     Yields the claim, or ``None`` when MCP owns the item's media. Staging writes run in
     autocommit while the provider downloads, so no transaction or row lock is held during
-    network I/O. Finish with ``complete_media_replacement`` or ``fail_media_replacement``.
-    An unexpected exception discards the staged rows and their files.
+    network I/O. Stage rows with ``stage_provider_media`` and finish with
+    ``complete_media_replacement`` or ``fail_media_replacement``. When MCP takes over the
+    item mid-pass, the pass ends quietly as superseded. An unexpected exception discards
+    the staged rows and their files.
     """
     item, claim = claim_provider_item(candidate, protect_imported_media=True, track_revision=False)
     if claim is None:
@@ -158,6 +189,9 @@ def provider_media_pass(candidate):
     token = _active_media_pass.set(claim)
     try:
         yield claim
+    except ProviderPassSuperseded:
+        _discard_staged_media(claim)
+        _log_superseded(claim)
     except BaseException:
         _discard_staged_media(claim)
         raise
@@ -184,6 +218,7 @@ def complete_media_replacement(claim, *, replace_existing=True) -> bool:
         claim.staged.clear()
         return True
     _discard_staged_media(claim)
+    _log_superseded(claim)
     return False
 
 
@@ -205,7 +240,12 @@ def _transaction_failed() -> bool:
 
 
 def _discard_staged_media(claim) -> None:
-    """Delete the rows this pass staged, then their files once the deletion commits."""
+    """Delete the rows this pass staged, then their files once the deletion commits.
+
+    Rows are kept when MCP completed the item meanwhile: ``stage_provider_media`` inserts
+    only before a finalize commits, and finalization lists every current row, so each
+    staged row still present belongs to the finalized manifest.
+    """
 
     staged = list(claim.staged.values())
     claim.staged.clear()
@@ -216,6 +256,15 @@ def _discard_staged_media(claim) -> None:
         _remove_media_files(claim.item_id, staged)
         return
     with transaction.atomic():
+        # Lock the item first, in the same order as MCP finalization.
+        item = _lock_item(claim.model, claim.item_id)
+        if item is not None and item.mcp_media_completed:
+            logger.info(
+                "Keeping provider-staged media finalized by MCP item_id=%s media_ids=%s",
+                claim.item_id,
+                sorted(row.pk for row in staged),
+            )
+            return
         current = {
             row.pk: row
             for row in RVMedia.objects.select_for_update().filter(pk__in=[row.pk for row in staged])

@@ -32,8 +32,9 @@ from rvservices.results import (
     log_safe_exception,
     provider_media_pass,
     publish_provider_item,
+    stage_provider_media,
 )
-from rvsite.models import RVItem, RVMedia, RVService
+from rvsite.models import RVItem, RVService
 
 logger = logging.getLogger(__name__)
 
@@ -315,9 +316,7 @@ def mirror_instagram(specific_item=None):
                     raise ValueError("Instagram item has no media payloads")
 
                 for media_item in media_items:
-                    rvm = RVMedia()
-                    rvm.item = item
-                    rvm.save()
+                    rvm = stage_provider_media(item)
 
                     media_url = media_item.get("media_url")
                     if not media_url:
