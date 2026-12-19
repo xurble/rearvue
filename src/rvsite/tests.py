@@ -144,6 +144,44 @@ class DomainOriginTests(SimpleTestCase):
         self.assertEqual(domain.public_origin, "http://archive.example.com")
 
 
+class ArchiveDateTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        owner = get_user_model().objects.create_user(username="archive-owner")
+        RVDomain.objects.create(name="example.com", owner=owner)
+
+    def test_nonexistent_dates_return_404(self):
+        self.client.raise_request_exception = False
+        for path in (
+            "/rv/0/",
+            "/rv/99999/",
+            "/rv/4294967296/",
+            "/rv/2024/0/",
+            "/rv/2024/13/",
+            "/rv/2024/13/1/",
+            "/rv/2024/2/31/",
+            "/rv/2023/2/29/",
+        ):
+            with self.subTest(path=path):
+                response = self.client.get(path, HTTP_HOST="example.com")
+                self.assertEqual(response.status_code, 404)
+
+    def test_valid_date_pages_render(self):
+        for path in ("/rv/2024/", "/rv/2024/2/", "/rv/2024/2/29/"):
+            with self.subTest(path=path):
+                response = self.client.get(path, HTTP_HOST="example.com")
+                self.assertEqual(response.status_code, 200)
+
+    def test_boundary_months_render_only_available_navigation(self):
+        first = self.client.get("/rv/1/1/", HTTP_HOST="example.com")
+        self.assertContains(first, "/rv/1/2/")
+        self.assertNotContains(first, "Earlier")
+
+        last = self.client.get("/rv/9999/12/", HTTP_HOST="example.com")
+        self.assertContains(last, "/rv/9999/11/")
+        self.assertNotContains(last, "Later")
+
+
 class ItemLinkTests(TestCase):
     def setUp(self):
         owner = get_user_model().objects.create_user(username="owner")
