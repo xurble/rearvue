@@ -458,3 +458,74 @@ class MCPHousekeepingRobustnessTests(TestCase):
                 patch("rvmcp.management.commands.run_mcp_jobs.run_one_job", side_effect=[True, True, False]):
             call_command("run_mcp_jobs", max_jobs=2, stdout=io.StringIO())
         self.assertEqual([call.kwargs["finished_payloads"] for call in purge.call_args_list], [True, False])
+
+    def test_a_stale_attempt_stopped_by_its_own_heartbeat_removes_its_file(self):
+        from .jobs import claim_next_job, execute_claimed_job
+
+        with private_storage() as (_data_root, generated_root):
+            job = submit_export(self.client_record, self.domain.id)
+            claimed = claim_next_job("stale-worker")
+            MCPJob.objects.filter(pk=job.pk).update(lease_token="taken-over")
+            execute_claimed_job(claimed)
+            self.assertEqual(list((generated_root / "exports").rglob("*")), [generated_root / "exports" / str(self.domain.id)])
+            job.refresh_from_db()
+            self.assertEqual((job.status, job.lease_token, job.artifact_path, job.failures), (
+                MCPJob.Status.RUNNING, "taken-over", "", [],
+            ))
+
+    def test_a_paused_attempt_cannot_clear_the_artifact_a_later_attempt_recorded(self):
+        from .exports import build_export_artifact
+
+        with private_storage() as (_data_root, generated_root):
+            live = self.run_export()
+            live_file = generated_root / live.artifact_path
+            paused = MCPJob.objects.get(pk=live.pk)
+            paused.status = MCPJob.Status.RUNNING
+            paused.lease_token = "paused"
+            with self.assertRaises(MCPServiceError) as raised:
+                build_export_artifact(paused, lambda **_progress: None)
+            self.assertEqual(raised.exception.code, "lease_lost")
+            live.refresh_from_db()
+            self.assertEqual(generated_root / live.artifact_path, live_file)
+            self.assertTrue(live_file.exists())
+            self.assertEqual(self.export_files(generated_root), [live_file])
+
+    def test_the_finished_payload_scan_repeats_until_it_succeeds(self):
+        results = [{"job_payloads": None}, {"job_payloads": 0}, {}]
+        with patch("rvmcp.management.commands.run_mcp_jobs.purge_expired_mcp_state", side_effect=results) as purge, \
+                patch("rvmcp.management.commands.run_mcp_jobs.time.monotonic", side_effect=[0, 61, 122]), \
+                patch("rvmcp.management.commands.run_mcp_jobs.run_one_job", side_effect=[True, True, True]):
+            call_command("run_mcp_jobs", max_jobs=3, stdout=io.StringIO())
+        self.assertEqual([call.kwargs["finished_payloads"] for call in purge.call_args_list], [True, True, False])
+
+    def test_the_sweep_spares_files_of_jobs_that_may_still_run(self):
+        import os
+
+        with private_storage() as (_data_root, generated_root):
+            finished = self.run_export()
+            queued = submit_export(self.client_record, self.domain.id)
+            folder = generated_root / "exports" / str(self.domain.id)
+            in_progress = folder / f".export-{queued.id}-abc"
+            renamed = folder / f"job-{queued.id}-def.ndjson"
+            leftover = folder / f".export-{finished.id}-ghi"
+            old = timezone.now().timestamp() - 2 * 24 * 60 * 60
+            for path in (in_progress, renamed, leftover):
+                path.write_text("x")
+                os.utime(path, (old, old))
+            purge_expired_mcp_state()
+            self.assertTrue(in_progress.exists() and renamed.exists())
+            self.assertFalse(leftover.exists())
+
+    @override_settings(MCP_ARTIFACT_TTL_SECONDS=60)
+    def test_a_short_artifact_lifetime_still_leaves_recent_files_alone(self):
+        import os
+
+        with private_storage() as (_data_root, generated_root):
+            folder = generated_root / "exports" / str(self.domain.id)
+            folder.mkdir(parents=True)
+            hour_old = folder / ".export-12345-abc"
+            hour_old.write_text("x")
+            stamp = timezone.now().timestamp() - 60 * 60
+            os.utime(hour_old, (stamp, stamp))
+            self.assertEqual(purge_expired_mcp_state()["orphaned_export_files"], 0)
+            self.assertTrue(hour_old.exists())

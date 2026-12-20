@@ -41,10 +41,12 @@ class Command(BaseCommand):
                 # Finished jobs' payloads are released when they finish, so only the first
                 # cleanup scans for older ones.
                 try:
-                    purge_expired_mcp_state(finished_payloads=first_cleanup)
+                    counts = purge_expired_mcp_state(finished_payloads=first_cleanup)
                 except Exception:
                     logger.exception("MCP cleanup failed")
-                first_cleanup = False
+                    counts = {}
+                # Keep scanning until that scan has succeeded once.
+                first_cleanup = first_cleanup and counts.get("job_payloads") is None
                 next_cleanup = now + 60
             claimed = run_one_job(worker_id)
             if claimed:

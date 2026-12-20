@@ -331,12 +331,12 @@ The cleanup is safe to run repeatedly and alongside workers. Each run removes:
 | State | Removed |
 | --- | --- |
 | Export artifact files under `MCP_GENERATED_ROOT/exports` | After `artifact_expires_at`. The job keeps its result but no longer reports an artifact. A file whose deletion fails is retried on the next run. |
-| Unreferenced export files (`job-*.ndjson` and `.export-*` temporary files) | Once older than `MCP_ARTIFACT_TTL_SECONDS`: files left by a worker stopped mid-write or by earlier releases. |
+| Unreferenced export files (`job-*.ndjson` and `.export-*` temporary files) | Once older than `MCP_ARTIFACT_TTL_SECONDS`, and at least six hours, and never while their job is queued or running: files left by a worker stopped mid-write or by earlier releases. |
 | Export snapshots | After `MCP_EXPORT_SNAPSHOT_TTL_SECONDS`, if not already removed when their last page was read. |
 | Idempotency records and their stored responses | After `MCP_IDEMPOTENCY_TTL_SECONDS`. |
 | Deletion previews | After `MCP_DESTRUCTIVE_PREVIEW_TTL_SECONDS`, whether used or not. |
 | Media upload sessions, finished or not | After `MCP_MEDIA_UPLOAD_TTL_SECONDS`. |
-| Twitter archive content in finished job payloads | When the job finishes. The worker's first cleanup and `purge_mcp_state` also catch jobs finished before this behavior existed. |
+| Twitter archive content in finished job payloads | When the job finishes. The worker's cleanup (until it has succeeded once) and `purge_mcp_state` also catch jobs finished before this behavior existed. |
 
 File cleanup uses the same controlled-path checks as deletion: it never follows symlinks or removes anything outside `MCP_GENERATED_ROOT`. An artifact reference that fails those checks is dropped without touching the file and logged. Job rows and audit records are not removed.
 

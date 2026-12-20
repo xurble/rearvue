@@ -377,6 +377,13 @@ def _discard_previous_artifact(job):
     """Remove the artifact an earlier, unsuccessful attempt of this job wrote."""
     if not job.artifact_path:
         return
+    # Clear the reference only while this attempt holds the job and the reference is the
+    # one it read, so a paused attempt can never clear what a later attempt recorded.
+    cleared = MCPJob.objects.filter(
+        pk=job.pk, status=MCPJob.Status.RUNNING, lease_token=job.lease_token, artifact_path=job.artifact_path,
+    ).update(artifact_path="", artifact_sha256="", artifact_size=0, artifact_expires_at=None, updated_at=timezone.now())
+    if not cleared:
+        raise MCPServiceError("lease_lost", "This export attempt no longer holds the job.", retryable=True)
     error = delete_controlled_artifact(job.artifact_path)
     if error:
         logger.warning("MCP export artifact cleanup failed", extra={"job_id": job.pk, "code": error})
@@ -384,7 +391,6 @@ def _discard_previous_artifact(job):
     job.artifact_sha256 = ""
     job.artifact_size = 0
     job.artifact_expires_at = None
-    job.save(update_fields=["artifact_path", "artifact_sha256", "artifact_size", "artifact_expires_at", "updated_at"])
 
 
 def build_export_artifact(job, report):
@@ -399,7 +405,7 @@ def build_export_artifact(job, report):
     count = 0
     digest = hashlib.sha256()
     try:
-        with tempfile.NamedTemporaryFile(dir=folder, prefix=".export-", delete=False) as handle:
+        with tempfile.NamedTemporaryFile(dir=folder, prefix=f".export-{job.id}-", delete=False) as handle:
             temporary = Path(handle.name)
             os.chmod(temporary, 0o600)
             normalized = normalize_export_filters(job.client, job.payload.get("filters"))
@@ -418,7 +424,23 @@ def build_export_artifact(job, report):
         if temporary is not None:
             temporary.unlink(missing_ok=True)
         raise
-    report(current=count, total=count)
+    try:
+        # Reporting checks the lease too: an attempt that fails here, or below, removes
+        # the file it wrote rather than leaving an unreferenced copy of the domain.
+        report(current=count, total=count)
+        _record_artifact(job, root, destination, digest, count)
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+    return {
+        "record_count": count,
+        "sha256": job.artifact_sha256,
+        "size": job.artifact_size,
+        "resumable": True,
+    }
+
+
+def _record_artifact(job, root, destination, digest, count):
     job.artifact_path = str(destination.relative_to(root))
     job.artifact_sha256 = digest.hexdigest()
     job.artifact_size = destination.stat().st_size
@@ -438,11 +460,4 @@ def build_export_artifact(job, report):
         updated_at=timezone.now(),
     )
     if not recorded:
-        destination.unlink(missing_ok=True)
         raise MCPServiceError("lease_lost", "This export attempt no longer holds the job.", retryable=True)
-    return {
-        "record_count": count,
-        "sha256": job.artifact_sha256,
-        "size": job.artifact_size,
-        "resumable": True,
-    }

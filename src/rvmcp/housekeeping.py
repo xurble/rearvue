@@ -1,6 +1,7 @@
 """Removal of expired MCP state: export files, records, and finished job payloads."""
 
 import logging
+import re
 import stat
 
 from django.conf import settings
@@ -45,6 +46,10 @@ def purge_expired_export_artifacts(now=None):
 
 
 EXPORT_FILE_PREFIXES = (".export-", "job-")
+EXPORT_FILE_JOB = re.compile(r"^(?:\.export-|job-)(\d+)-")
+# Files of a job that may still be running are never swept, and others only after at least
+# this long, so a slow export is never removed mid-write even with a short artifact lifetime.
+ORPHAN_MINIMUM_AGE_SECONDS = 6 * 60 * 60
 
 
 def purge_orphaned_export_files(now=None):
@@ -61,14 +66,23 @@ def purge_orphaned_export_files(now=None):
     exports = root / "exports"
     if exports.is_symlink() or not exports.is_dir():
         return 0
-    cutoff = (now or timezone.now()).timestamp() - settings.MCP_ARTIFACT_TTL_SECONDS
+    cutoff = (now or timezone.now()).timestamp() - max(settings.MCP_ARTIFACT_TTL_SECONDS, ORPHAN_MINIMUM_AGE_SECONDS)
     referenced = set(MCPJob.objects.exclude(artifact_path="").order_by().values_list("artifact_path", flat=True))
+    active = {
+        str(job_id)
+        for job_id in MCPJob.objects.filter(status__in=(MCPJob.Status.QUEUED, MCPJob.Status.RUNNING))
+        .order_by()
+        .values_list("id", flat=True)
+    }
     removed = 0
     for folder in exports.iterdir():
         if folder.is_symlink() or not folder.is_dir():
             continue
         for entry in folder.iterdir():
             if not entry.name.startswith(EXPORT_FILE_PREFIXES) or str(entry.relative_to(root)) in referenced:
+                continue
+            owner = EXPORT_FILE_JOB.match(entry.name)
+            if owner and owner.group(1) in active:
                 continue
             try:
                 info = entry.lstat()
