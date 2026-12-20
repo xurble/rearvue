@@ -105,6 +105,8 @@ MCP_DESTRUCTIVE_PREVIEW_TTL_SECONDS = getattr(
 )
 MCP_MAX_DESTRUCTIVE_RECORDS = getattr(settings_server, "MCP_MAX_DESTRUCTIVE_RECORDS", 100)
 MCP_MAX_MEDIA_BYTES = getattr(settings_server, "MCP_MAX_MEDIA_BYTES", 25 * 1024 * 1024)
+# Per-file cap for provider mirror downloads (Flickr, Instagram, RSS, Twitter).
+MIRROR_MAX_MEDIA_BYTES = getattr(settings_server, "MIRROR_MAX_MEDIA_BYTES", 200 * 1024 * 1024)
 MCP_MEDIA_UPLOAD_TTL_SECONDS = getattr(settings_server, "MCP_MEDIA_UPLOAD_TTL_SECONDS", 24 * 60 * 60)
 MCP_MAX_ACTIVE_MEDIA_UPLOADS = getattr(settings_server, "MCP_MAX_ACTIVE_MEDIA_UPLOADS", 8)
 MCP_FFMPEG_EXECUTABLE = getattr(settings_server, "MCP_FFMPEG_EXECUTABLE", "ffmpeg")

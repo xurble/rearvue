@@ -301,7 +301,12 @@ def commit_media_upload(client, upload_id):
 
 def _validate_durable_media(media):
     if media.media_type not in {1, 2, 3}:
-        raise MCPServiceError("media_incomplete", "The media manifest includes an unsupported or empty record.")
+        # A provider pass may still be staging this record; it can complete it, or MCP can
+        # replace it, so a later finalize with the current manifest can succeed.
+        raise MCPServiceError(
+            "media_incomplete", "The media manifest includes an unsupported or empty record.",
+            retryable=True, details={"media_id": media.id},
+        )
     try:
         if media.mcp_content_sha256:
             original = controlled_generated_media_path(media, media.original_media)

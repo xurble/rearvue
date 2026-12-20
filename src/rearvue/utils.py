@@ -7,7 +7,7 @@ import socket
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import urljoin, urlparse, urlsplit, urlunparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -210,6 +210,49 @@ def get_public_url(url, *, timeout=30, headers=None, stream=False):
     raise requests.TooManyRedirects(f"More than {MAX_REDIRECT_HOPS} redirects")
 
 
+class MediaTooLargeError(ValueError):
+    """A media download exceeded the configured size limit."""
+
+
+DOWNLOAD_CHUNK_BYTES = 64 * 1024
+
+
+def download_public_media(url, *, timeout=30, max_bytes=None):
+    """Return the body of a public URL, streamed and bounded by ``max_bytes``.
+
+    ``max_bytes`` defaults to ``settings.MIRROR_MAX_MEDIA_BYTES``. A declared
+    ``Content-Length`` over the limit is rejected before the body is read, and a
+    body that grows past the limit is abandoned as soon as it does, so the
+    remainder is never read into memory. Both raise ``MediaTooLargeError``.
+    """
+    limit = settings.MIRROR_MAX_MEDIA_BYTES if max_bytes is None else max_bytes
+    response = get_public_url(url, timeout=timeout, stream=True)
+    try:
+        response.raise_for_status()
+        declared = response.headers.get("Content-Length")
+        if declared:
+            try:
+                declared_size = int(declared)
+            except ValueError as exc:
+                raise ValueError("Media response has an invalid content length") from exc
+            if declared_size < 0:
+                raise ValueError("Media response has an invalid content length")
+            if declared_size > limit:
+                raise MediaTooLargeError("Media exceeds the configured limit")
+        chunks = []
+        size = 0
+        for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_BYTES):
+            if not chunk:
+                continue
+            size += len(chunk)
+            if size > limit:
+                raise MediaTooLargeError("Media exceeds the configured limit")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        response.close()
+
+
 def make_full_path(local_path):
 
     return os.path.join(settings.DATA_STORE, local_path)
@@ -276,14 +319,32 @@ def write_media_content(local_path, content):
     return str(destination)
 
 
-def _resolve_domain(host_header):
+def _alt_domain_host(alt_domain):
+    """Return the lowercased host[:port] of an alt_domain, which may omit its scheme."""
+    alias = (alt_domain or "").strip()
+    if not alias:
+        return ""
     try:
-        return RVDomain.objects.get(name=host_header)
-    except RVDomain.DoesNotExist:
-        pass
-    qs = RVDomain.objects.filter(alt_domain__icontains=host_header).order_by("id")
-    if qs.exists():
-        return qs.first()
+        return urlsplit(alias if "://" in alias else "//" + alias).netloc.lower()
+    except ValueError:
+        return ""
+
+
+def _resolve_domain(host_header):
+    """Map a request host to the domain whose name or alt_domain host equals it.
+
+    The host is compared case-insensitively, port included, as the request sent it.
+    """
+    host = (host_header or "").strip().lower()
+    if not host:
+        return None
+    domain = RVDomain.objects.filter(name__iexact=host).order_by("id").first()
+    if domain is not None:
+        return domain
+    # Narrow the candidates in SQL, then require the alias host to match exactly.
+    for domain in RVDomain.objects.filter(alt_domain__icontains=host).order_by("id"):
+        if _alt_domain_host(domain.alt_domain) == host:
+            return domain
     return None
 
 

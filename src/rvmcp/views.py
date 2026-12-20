@@ -1,7 +1,6 @@
 import mimetypes
 import os
 import re
-from urllib.parse import urlsplit
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
@@ -9,7 +8,7 @@ from django.core.handlers.asgi import ASGIRequest
 from django.http import FileResponse, Http404, HttpResponse, StreamingHttpResponse
 from django.views.decorators.http import require_GET, require_safe
 
-from rearvue.utils import _resolve_domain
+from rearvue.utils import _alt_domain_host, _resolve_domain
 from rvsite.models import RVItem, RVMedia
 
 from .capabilities import controlled_artifact_path, controlled_generated_media_path, controlled_media_path
@@ -142,14 +141,8 @@ def archive_media(request, media_id, variant):
     domain = _resolve_domain(host)
     if domain is None:
         raise Http404
-    if host != domain.name.lower():
-        alias = domain.alt_domain.strip()
-        try:
-            alias_host = urlsplit(alias if "://" in alias else "//" + alias).netloc.lower()
-        except ValueError:
-            raise Http404 from None
-        if host != alias_host:
-            raise Http404
+    if host not in (domain.name.lower(), _alt_domain_host(domain.alt_domain)):
+        raise Http404
     media = RVMedia.objects.select_related("item").filter(pk=media_id, item__domain=domain).first()
     if media is None or not media.mcp_content_sha256:
         raise Http404

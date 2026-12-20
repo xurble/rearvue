@@ -16,8 +16,9 @@ from rvservices.results import (
     locked_provider_item,
     log_safe_exception,
     provider_media_pass,
+    stage_provider_media,
 )
-from rvsite.models import RVItem, RVMedia, RVService
+from rvsite.models import RVItem, RVService
 
 logger = logging.getLogger(__name__)
 
@@ -195,17 +196,18 @@ def _mirror_flickr_candidate(client, candidate):
                 exc=exc,
             )
             return OperationResult(failed=1)
+    # MCP took over the item while it was staging; provider_media_pass logged it.
+    return OperationResult()
 
 
 def _mirror_flickr_item(client, item):
     data = json.loads(item.raw_data)
-    media = RVMedia.objects.create(item=item)
+    media = stage_provider_media(item)
 
     if data["media"] == "photo":
         original_url = data["url_o"]
-        original = utils.get_public_url(original_url, timeout=30)
-        original.raise_for_status()
-        original_extension = utils.get_extension(original_url)
+        original = utils.download_public_media(original_url)
+        original_extension = utils.get_extension(original_url) or "jpg"
         media.media_type = 1
     else:
         sizes = client.photos.getSizes(photo_id=item.item_id)["sizes"]["size"]
@@ -215,14 +217,13 @@ def _mirror_flickr_item(client, item):
         )
         if video is None:
             raise ValueError("Flickr video has no original source")
-        original = utils.get_public_url(video["source"], timeout=30)
-        original.raise_for_status()
+        original = utils.download_public_media(video["source"])
         original_extension = "mp4"
         media.media_type = 2
 
     original_path = media.make_original_path(original_extension)
     media.save(update_fields=["media_type", "original_media"])
-    _write_media_content(original_path, original.content)
+    _write_media_content(original_path, original)
 
     primary_key = next(
         (key for key in ("url_l", "url_m", "url_o") if key in data),
@@ -231,12 +232,11 @@ def _mirror_flickr_item(client, item):
     if primary_key is None:
         raise ValueError("Flickr item has no primary image source")
     primary_url = data[primary_key]
-    primary = utils.get_public_url(primary_url, timeout=30)
-    primary.raise_for_status()
+    primary = utils.download_public_media(primary_url)
     primary_extension = utils.get_extension(primary_url) or "jpg"
     local_primary_path = media.make_primary_path(primary_extension)
     media.save(update_fields=["primary_media"])
-    primary_path = _write_media_content(local_primary_path, primary.content)
+    primary_path = _write_media_content(local_primary_path, primary)
 
     with Image.open(primary_path) as image:
         ratio = float(image.size[0]) / float(image.size[1])
@@ -252,7 +252,6 @@ def _mirror_flickr_item(client, item):
         thumbnail_path = media.make_thumbnail_path(primary_extension)
         media.save(update_fields=["thumbnail"])
         image.save(utils.make_full_path(thumbnail_path))
-    media.save()
 
 
 def _write_media_content(local_path, content):

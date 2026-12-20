@@ -4,7 +4,6 @@ from datetime import UTC, date, datetime
 from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import requests
@@ -18,7 +17,8 @@ from feeds.models import Enclosure, Post, Source
 from flickrapi.exceptions import FlickrError
 from PIL import Image
 
-from rvservices.flickr_service import mirror_flickr, update_flickr
+from rearvue.testing import FakeMediaResponse
+from rvservices.flickr_service import mirror_flickr, mirror_flickr_item, update_flickr
 from rvservices.instagram_graph_service import _download_binary, mirror_instagram
 from rvservices.results import OperationResult, log_safe_exception
 from rvservices.rss_service import fix_rss_item, mirror_rss
@@ -251,7 +251,7 @@ class ServiceFailureLoggingTests(TestCase):
         self.assertNotIn("top-secret", output)
         self.assertFalse(item.rvmedia_set.exists())
 
-    @override_settings(MCP_MAX_MEDIA_BYTES=4)
+    @override_settings(MIRROR_MAX_MEDIA_BYTES=4)
     @patch("rvservices.instagram_graph_service.utils.get_public_url")
     def test_instagram_download_uses_redirect_safe_bounded_stream(self, get_public_url):
         response = Mock(headers={})
@@ -270,10 +270,7 @@ class ServiceFailureLoggingTests(TestCase):
 
     @patch("rvservices.twitter_service.utils.get_public_url")
     def test_media_decode_failure_preserves_twitter_state(self, get_public_url):
-        response = SimpleNamespace(
-            content=b"not an image",
-            raise_for_status=lambda: None,
-        )
+        response = FakeMediaResponse(b"not an image")
         get_public_url.return_value = response
         service = self.create_service("twitter")
         item = self.create_item(
@@ -312,10 +309,7 @@ class ServiceFailureLoggingTests(TestCase):
 
     @patch("rvservices.twitter_service.utils.get_public_url")
     def test_media_write_failure_preserves_twitter_state(self, get_public_url):
-        response = SimpleNamespace(
-            content=b"image bytes",
-            raise_for_status=lambda: None,
-        )
+        response = FakeMediaResponse(b"image bytes")
         get_public_url.return_value = response
         service = self.create_service("twitter")
         item = self.create_item(
@@ -501,10 +495,7 @@ class ServiceFailureLoggingTests(TestCase):
     def test_rss_image_mirror_resizes_while_source_is_open(self, get_public_url):
         image_bytes = BytesIO()
         Image.new("RGB", (4, 2)).save(image_bytes, format="JPEG")
-        get_public_url.return_value = SimpleNamespace(
-            content=image_bytes.getvalue(),
-            raise_for_status=lambda: None,
-        )
+        get_public_url.return_value = FakeMediaResponse(image_bytes.getvalue())
         service = self.create_service("rss")
         source = Source.objects.create(feed_url="https://example.com/feed.xml")
         post = Post.objects.create(
@@ -580,10 +571,7 @@ class ServiceFailureLoggingTests(TestCase):
     def test_decompression_bomb_is_an_operational_item_failure(
         self, get_public_url, _image_open
     ):
-        get_public_url.return_value = SimpleNamespace(
-            content=b"image bytes",
-            raise_for_status=lambda: None,
-        )
+        get_public_url.return_value = FakeMediaResponse(b"image bytes")
         service = self.create_service("twitter")
         item = self.create_item(
             service,
@@ -663,6 +651,194 @@ class ServiceFailureLoggingTests(TestCase):
         self.assertEqual(result, OperationResult(failed=1))
         self.assertEqual(item.mirror_state, 0)
         self.assertFalse(item.rvmedia_set.exists())
+
+    @patch("rvservices.flickr_service._flickr_client", return_value=Mock())
+    def test_flickr_mirrors_extensionless_original_as_jpg(self, _client_factory):
+        original_url = "https://cdn.example.com/original"
+        primary_url = "https://cdn.example.com/large.jpg"
+        image = BytesIO()
+        Image.new("RGB", (4, 2)).save(image, format="JPEG")
+        content = image.getvalue()
+        responses = {
+            original_url: FakeMediaResponse(content),
+            primary_url: FakeMediaResponse(content),
+        }
+        service = self.create_service("flickr", config={"user_id": "provider-user"})
+        item = self.create_item(
+            service,
+            raw_data=json.dumps({"media": "photo", "url_o": original_url, "url_l": primary_url}),
+            mirror_state=0,
+        )
+
+        with (
+            patch(
+                "rvservices.flickr_service.utils.get_public_url",
+                side_effect=lambda url, **_options: responses[url],
+            ),
+            TemporaryDirectory() as data_store,
+            override_settings(DATA_STORE=data_store),
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                result = mirror_flickr_item(item)
+            item.refresh_from_db()
+            media = item.rvmedia_set.get()
+            self.assertEqual(result, OperationResult(processed=1))
+            self.assertEqual(item.mirror_state, 1)
+            self.assertTrue(media.original_media.endswith("_o.jpg"))
+            self.assertEqual((Path(data_store) / media.original_media).read_bytes(), content)
+            self.assertTrue((Path(data_store) / media.primary_media).is_file())
+            self.assertTrue((Path(data_store) / media.thumbnail).is_file())
+
+    def oversized_mirror(self, module, mirror, responses):
+        """Run ``mirror`` with ``responses`` served by URL under a 16-byte limit."""
+        with (
+            patch(
+                f"rvservices.{module}.utils.get_public_url",
+                side_effect=lambda url, **_options: responses[url],
+            ),
+            TemporaryDirectory() as data_store,
+            override_settings(DATA_STORE=data_store, MIRROR_MAX_MEDIA_BYTES=16),
+            self.assertLogs(f"rvservices.{module}", level="ERROR") as logs,
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                result = mirror()
+            remaining_files = [path for path in Path(data_store).rglob("*") if path.is_file()]
+        self.assertIn("error_type=MediaTooLargeError", " ".join(logs.output))
+        self.assertEqual(remaining_files, [])
+        return result
+
+    def assert_mirror_failed(self, item, result):
+        item.refresh_from_db()
+        self.assertEqual(result, OperationResult(failed=1))
+        self.assertEqual(item.mirror_state, 0)
+        self.assertFalse(item.rvmedia_set.exists())
+
+    def test_oversized_twitter_downloads_fail_the_item(self):
+        photo = "https://cdn.example.com/photo.jpg"
+        twitpic = "https://twitpic.example.com/page"
+        video = "https://cdn.example.com/video.mp4"
+        poster = "https://cdn.example.com/poster.jpg"
+        video_media = {
+            "type": "video",
+            "media_url_https": poster,
+            "video_info": {
+                "variants": [{"content_type": "video/mp4", "url": video, "bitrate": 1}]
+            },
+        }
+        big = b"x" * 17
+        cases = {
+            "declared photo": (
+                {"type": "photo", "media_url_https": photo},
+                {photo: FakeMediaResponse(big, headers={"Content-Length": "17"})},
+            ),
+            "twitpic page": (
+                {"type": "photo", "media_url_https": twitpic},
+                {twitpic: FakeMediaResponse(chunks=[b"<html>", b"x" * 11, b"never read"])},
+            ),
+            "undeclared video": (
+                video_media,
+                {video: FakeMediaResponse(chunks=[b"x" * 10, b"x" * 7, b"never read"])},
+            ),
+            "video poster": (
+                video_media,
+                {
+                    video: FakeMediaResponse(b"video bytes"),
+                    poster: FakeMediaResponse(chunks=[b"x" * 16, b"x", b"never read"]),
+                },
+            ),
+        }
+        service = self.create_service("twitter")
+        for index, (name, (media, responses)) in enumerate(cases.items()):
+            with self.subTest(name):
+                item = self.create_item(
+                    service,
+                    item_id=f"oversized-tweet-{index}",
+                    raw_data=json.dumps({"entities": {"media": [media]}}),
+                    mirror_state=0,
+                )
+
+                result = self.oversized_mirror(
+                    "twitter_service",
+                    lambda: mirror_twitter(specific_item=item),
+                    responses,
+                )
+
+                self.assert_mirror_failed(item, result)
+                for response in responses.values():
+                    self.assertLessEqual(response.chunks_read, 2)
+                    self.assertTrue(response.closed)
+
+    def test_oversized_rss_enclosure_fails_the_item(self):
+        service = self.create_service("rss")
+        source = Source.objects.create(feed_url="https://example.com/feed.xml")
+        cases = {
+            "declared": FakeMediaResponse(b"x" * 17, headers={"Content-Length": "17"}),
+            "undeclared": FakeMediaResponse(chunks=[b"x" * 10, b"x" * 7, b"never read"]),
+            "understated": FakeMediaResponse(
+                chunks=[b"x" * 10, b"x" * 7, b"never read"], headers={"Content-Length": "4"}
+            ),
+        }
+        for index, (name, response) in enumerate(cases.items()):
+            with self.subTest(name):
+                post = Post.objects.create(
+                    source=source,
+                    title="RSS podcast",
+                    body="",
+                    found=timezone.now(),
+                    created=timezone.now(),
+                    guid=f"oversized-rss-{index}",
+                    index=index,
+                )
+                enclosure = f"https://cdn.example.com/episode-{index}.mp4"
+                Enclosure.objects.create(post=post, href=enclosure, type="video/mp4")
+                item = self.create_item(
+                    service,
+                    item_id=f"oversized-rss-{index}",
+                    raw_data=str(post.id),
+                    mirror_state=0,
+                )
+
+                result = self.oversized_mirror(
+                    "rss_service",
+                    lambda: mirror_rss(specific_item=item),
+                    {enclosure: response},
+                )
+
+                self.assert_mirror_failed(item, result)
+                self.assertLessEqual(response.chunks_read, 2)
+                self.assertTrue(response.closed)
+
+    @patch("rvservices.flickr_service._flickr_client", return_value=Mock())
+    def test_oversized_flickr_downloads_fail_the_item(self, _client_factory):
+        original = "https://cdn.example.com/original.jpg"
+        large = "https://cdn.example.com/large.jpg"
+        cases = {
+            "declared original": {
+                original: FakeMediaResponse(b"x" * 17, headers={"Content-Length": "17"}),
+            },
+            "undeclared primary": {
+                original: FakeMediaResponse(b"original"),
+                large: FakeMediaResponse(chunks=[b"x" * 10, b"x" * 7, b"never read"]),
+            },
+        }
+        service = self.create_service("flickr", config={"user_id": "provider-user"})
+        for index, (name, responses) in enumerate(cases.items()):
+            with self.subTest(name):
+                item = self.create_item(
+                    service,
+                    item_id=f"oversized-flickr-{index}",
+                    raw_data=json.dumps({"media": "photo", "url_o": original, "url_l": large}),
+                    mirror_state=0,
+                )
+
+                result = self.oversized_mirror(
+                    "flickr_service", lambda: mirror_flickr_item(item), responses
+                )
+
+                self.assert_mirror_failed(item, result)
+                for response in responses.values():
+                    self.assertLessEqual(response.chunks_read, 2)
+                    self.assertTrue(response.closed)
 
     def test_safe_exception_logging_omits_all_sensitive_exception_values(self):
         exception = ValueError(

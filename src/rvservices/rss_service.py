@@ -19,9 +19,10 @@ from rvservices.results import (
     log_safe_exception,
     provider_media_pass,
     publish_provider_item,
+    stage_provider_media,
 )
 from rvsite.captions import sanitize_caption_html
-from rvsite.models import RVItem, RVLink, RVMedia, RVService
+from rvsite.models import RVItem, RVLink, RVService
 
 logger = logging.getLogger(__name__)
 
@@ -158,14 +159,13 @@ def mirror_rss(specific_item=None):
 
 
 def _mirror_rss_enclosure(item, enclosure):
-    response = utils.get_public_url(enclosure.href, timeout=30)
-    response.raise_for_status()
+    content = utils.download_public_media(enclosure.href)
 
-    media = RVMedia.objects.create(item=item)
+    media = stage_provider_media(item)
     extension = enclosure.type.split("/")[-1]
     output_path = media.make_original_path(extension)
     media.save(update_fields=["original_media"])
-    target_path = utils.write_media_content(output_path, response.content)
+    target_path = utils.write_media_content(output_path, content)
 
     if enclosure.type.startswith("image/"):
         media.media_type = 1
@@ -186,8 +186,7 @@ def _mirror_rss_enclosure(item, enclosure):
             image.save(utils.make_full_path(thumbnail_path))
     else:
         media.media_type = 3 if enclosure.medium == "image" else 2
-
-    media.save()
+        media.save(update_fields=["media_type"])
 
 
 def find_rss_links(specific_item=None):

@@ -7,12 +7,24 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import requests
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.template.loader import render_to_string
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 
-from rearvue.utils import admin_page, get_extension, get_public_url, page, validate_public_http_url, write_media_content
+from rearvue.testing import FakeMediaResponse
+from rearvue.utils import (
+    MediaTooLargeError,
+    _resolve_domain,
+    admin_page,
+    download_public_media,
+    get_extension,
+    get_public_url,
+    page,
+    validate_public_http_url,
+    write_media_content,
+)
 from bs4 import BeautifulSoup
 
 from rvsite.models import RVDomain, RVItem, RVLink, RVMedia, RVService
@@ -107,6 +119,70 @@ class GetExtensionTests(SimpleTestCase):
         ):
             with self.subTest(url=url):
                 self.assertEqual(get_extension(url), "")
+@override_settings(MIRROR_MAX_MEDIA_BYTES=8)
+class DownloadPublicMediaTests(SimpleTestCase):
+    def download(self, response, **options):
+        with patch("rearvue.utils.get_public_url", return_value=response) as fetch:
+            try:
+                return download_public_media("https://cdn.example.com/media.mp4", **options)
+            finally:
+                fetch.assert_called_once_with(
+                    "https://cdn.example.com/media.mp4",
+                    timeout=options.get("timeout", 30),
+                    stream=True,
+                )
+
+    def test_body_within_the_limit_is_returned(self):
+        response = FakeMediaResponse(chunks=[b"1234", b"5678"], headers={"Content-Length": "8"})
+
+        self.assertEqual(self.download(response), b"12345678")
+        self.assertTrue(response.closed)
+
+    def test_declared_length_over_the_limit_is_rejected_before_reading(self):
+        response = FakeMediaResponse(chunks=[b"123456789"], headers={"Content-Length": "9"})
+
+        with self.assertRaises(MediaTooLargeError):
+            self.download(response)
+        self.assertEqual(response.chunks_read, 0)
+        self.assertTrue(response.closed)
+
+    def test_undeclared_body_is_abandoned_once_it_passes_the_limit(self):
+        response = FakeMediaResponse(chunks=[b"12345", b"6789", b"never read"])
+
+        with self.assertRaises(MediaTooLargeError):
+            self.download(response)
+        self.assertEqual(response.chunks_read, 2)
+        self.assertTrue(response.closed)
+
+    def test_body_longer_than_its_declared_length_is_abandoned(self):
+        response = FakeMediaResponse(
+            chunks=[b"12345", b"6789", b"never read"], headers={"Content-Length": "4"}
+        )
+
+        with self.assertRaises(MediaTooLargeError):
+            self.download(response)
+        self.assertEqual(response.chunks_read, 2)
+
+    def test_invalid_declared_length_is_rejected(self):
+        for declared in ("-1", "many"):
+            with self.subTest(declared=declared):
+                response = FakeMediaResponse(b"1", headers={"Content-Length": declared})
+
+                with self.assertRaisesMessage(ValueError, "invalid content length"):
+                    self.download(response)
+                self.assertTrue(response.closed)
+
+    def test_http_error_closes_the_response(self):
+        response = FakeMediaResponse(b"missing", status_code=404)
+
+        with self.assertRaises(requests.HTTPError):
+            self.download(response)
+        self.assertTrue(response.closed)
+
+    def test_explicit_limit_and_timeout_override_the_defaults(self):
+        response = FakeMediaResponse(b"123456789")
+
+        self.assertEqual(self.download(response, max_bytes=9, timeout=120), b"123456789")
 
 
 class WriteMediaContentTests(SimpleTestCase):
@@ -187,6 +263,40 @@ class ArchiveDateTests(TestCase):
             with self.subTest(path=path):
                 response = self.client.get(path, HTTP_HOST="example.com")
                 self.assertEqual(response.status_code, 200)
+
+    def test_item_url_with_invalid_month_and_unknown_slug_returns_404(self):
+        self.client.raise_request_exception = False
+        for path in ("/rv/2024/13/1/some-slug/", "/rv/2024/99/1/some-slug/"):
+            with self.subTest(path=path):
+                response = self.client.get(path, HTTP_HOST="example.com")
+                self.assertEqual(response.status_code, 404)
+
+    def test_item_url_with_invalid_month_redirects_to_the_item(self):
+        domain = RVDomain.objects.get(name="example.com")
+        service = RVService.objects.create(
+            name="Example feed",
+            domain=domain,
+            type=RVService.Type.RSS,
+            last_checked=datetime(2026, 8, 30, tzinfo=UTC),
+        )
+        item = RVItem(
+            service=service,
+            domain=domain,
+            item_id="example-item",
+            date_created=date(2026, 8, 30),
+            datetime_created=datetime(2026, 8, 30, 12, tzinfo=UTC),
+        )
+        item.save()
+        self.client.force_login(domain.owner)
+
+        response = self.client.get(f"/rv/2026/13/30/{item.get_slug()}/", HTTP_HOST="example.com")
+
+        self.assertRedirects(
+            response,
+            f"/rv/2026/8/30/{item.get_slug()}/",
+            status_code=301,
+            fetch_redirect_response=False,
+        )
 
     def test_boundary_months_render_only_available_navigation(self):
         first = self.client.get("/rv/1/1/", HTTP_HOST="example.com")
@@ -296,6 +406,58 @@ class AccessDecoratorTests(TestCase):
         request.user = self.user
 
         self.assertEqual(decorated(request).status_code, 403)
+
+
+class ResolveDomainTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(username="resolver")
+        self.domain = RVDomain.objects.create(name="example.com", owner=self.user)
+        self.other = RVDomain.objects.create(
+            name="other.example", alt_domain="https://notexample.com", owner=self.user
+        )
+
+    def test_exact_name_matches(self):
+        self.assertEqual(_resolve_domain("example.com"), self.domain)
+
+    def test_name_match_ignores_case(self):
+        self.assertEqual(_resolve_domain("Example.COM"), self.domain)
+
+    def test_alt_domain_substring_does_not_match(self):
+        self.domain.delete()
+
+        self.assertIsNone(_resolve_domain("example.com"))
+        self.assertIsNone(_resolve_domain("notexample"))
+        self.assertIsNone(_resolve_domain("https"))
+
+    def test_empty_host_resolves_to_no_domain(self):
+        self.assertIsNone(_resolve_domain(""))
+        self.assertIsNone(_resolve_domain(None))
+
+    def test_alt_domain_with_scheme_matches_its_host(self):
+        self.assertEqual(_resolve_domain("notexample.com"), self.other)
+        self.assertEqual(_resolve_domain("NotExample.com"), self.other)
+
+    def test_bare_host_alt_domain_matches(self):
+        self.other.alt_domain = " Archive.Example/ "
+        self.other.save(update_fields=["alt_domain"])
+
+        self.assertEqual(_resolve_domain("archive.example"), self.other)
+        self.assertIsNone(_resolve_domain("notexample.com"))
+
+    def test_alt_domain_port_must_match(self):
+        self.other.alt_domain = "http://notexample.com:8000/"
+        self.other.save(update_fields=["alt_domain"])
+
+        self.assertEqual(_resolve_domain("notexample.com:8000"), self.other)
+        self.assertIsNone(_resolve_domain("notexample.com"))
+
+    def test_page_serves_alt_domain_host_and_rejects_a_substring(self):
+        decorated = page(lambda request: request.domain)
+        factory = RequestFactory()
+
+        self.assertEqual(decorated(factory.get("/", HTTP_HOST="notexample.com")), self.other)
+        self.assertEqual(decorated(factory.get("/", HTTP_HOST="otexample.com")).status_code, 404)
+        self.assertEqual(decorated(factory.get("/", HTTP_HOST="")).status_code, 404)
 
 
 class ItemMediaRenderingTests(TestCase):

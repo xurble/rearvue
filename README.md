@@ -50,6 +50,7 @@ Optional overrides (read in `rearvue/settings.py` via `getattr` where noted):
 | `INSTAGRAM_GRAPH_API_VERSION` | Default `v22.0` |
 | `INSTAGRAM_OAUTH_SCOPES` | Default `instagram_business_basic` |
 | `FACEBOOK_ACCESS_TOKEN` | Optional; not used by the current Instagram Login flow |
+| `MIRROR_MAX_MEDIA_BYTES` | Largest single file a Flickr, Instagram, RSS, or Twitter mirror will download, in bytes. Default 200 MiB. Downloads are streamed and abandoned once they pass the limit; the item is logged as a mirror failure (`error_type=MediaTooLargeError`) and stays queued, so later runs fail it again until the limit is raised. Separate from `MCP_MAX_MEDIA_BYTES`, which caps MCP uploads |
 | `SECURE_SSL_REDIRECT` | Defaults to `True` when `DEBUG` is false |
 | `SESSION_COOKIE_SECURE` | Defaults to `True` when `DEBUG` is false |
 | `CSRF_COOKIE_SECURE` | Defaults to `True` when `DEBUG` is false |
@@ -64,6 +65,8 @@ Install production dependencies from `src/requirements.txt`. Contributors can in
 ### Optional MCP server
 
 RearVue includes a disabled-by-default authenticated MCP server for normalized archive reads, search, and item writes. It requires the ASGI entry point plus explicit client scopes and domain grants. See [the MCP contract and deployment guide](docs/MCP.md) for security settings, schemas, limits, and examples, and [the production ASGI templates](deploy/README.md) for Cloudflare, Nginx, Gunicorn, and systemd configuration.
+
+The MCP server also lets you mirror sources that RearVue cannot fetch from itself: services it has no built-in integration for, or platforms that lack a usable API, such as TikTok or Facebook. The MCP client supplies the posts and their media (for example, from the platform's own data export); RearVue then stores and serves them like any other archive item. Items must belong to a service, and MCP can only create services of the built-in types (`rss`, `twitter`, `flickr`, `instagram`), whose type cannot change later. Create one with `live` set to false so the built-in sync and mirror jobs leave it alone, then follow [the import workflow](docs/MCP.md#import-or-repair-an-item-with-media).
 
 ---
 
