@@ -50,6 +50,7 @@ Optional overrides (read in `rearvue/settings.py` via `getattr` where noted):
 | `INSTAGRAM_GRAPH_API_VERSION` | Default `v22.0` |
 | `INSTAGRAM_OAUTH_SCOPES` | Default `instagram_business_basic` |
 | `FACEBOOK_ACCESS_TOKEN` | Optional; not used by the current Instagram Login flow |
+| `MIRROR_MAX_MEDIA_BYTES` | Largest single file a Flickr, Instagram, RSS, or Twitter mirror will download, in bytes. Default 200 MiB. Downloads are streamed and abandoned once they pass the limit; the item is logged as a mirror failure (`error_type=MediaTooLargeError`) and stays queued, so later runs fail it again until the limit is raised. Separate from `MCP_MAX_MEDIA_BYTES`, which caps MCP uploads |
 | `SECURE_SSL_REDIRECT` | Defaults to `True` when `DEBUG` is false |
 | `SESSION_COOKIE_SECURE` | Defaults to `True` when `DEBUG` is false |
 | `CSRF_COOKIE_SECURE` | Defaults to `True` when `DEBUG` is false |

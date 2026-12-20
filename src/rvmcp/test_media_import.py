@@ -27,6 +27,7 @@ from feeds.models import Enclosure, Post, Source
 from PIL import Image
 from starlette.testclient import TestClient
 
+from rearvue.testing import FakeMediaResponse
 from rvservices.flickr_service import _upsert_flickr_item, mirror_flickr_item
 from rvservices.instagram_graph_service import mirror_instagram
 from rvservices.results import (
@@ -668,7 +669,7 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
                 thread.start()
                 thread.join(timeout=30)
                 self.assertFalse(thread.is_alive())
-            return SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+            return FakeMediaResponse(self.png)
 
         return fetch, outcomes
 
@@ -756,7 +757,7 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
                 transaction.set_rollback(True)
             raise DatabaseError("disk I/O error")
 
-        response = SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+        response = FakeMediaResponse(self.png)
         with (
             patch("rvservices.twitter_service.utils.get_public_url", return_value=response),
             patch("rvservices.twitter_service.Image.open", side_effect=failing_decode),
@@ -771,7 +772,7 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
 
         def fetch(*_args, **_kwargs):
             fetched.append(True)
-            return SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+            return FakeMediaResponse(self.png)
 
         database = connections["default"]
         real_commit = database.commit
@@ -866,7 +867,7 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
             finalized.extend(self.in_another_connection(self.finalize_current_media))
             return real_complete(claim, **kwargs)
 
-        response = SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+        response = FakeMediaResponse(self.png)
         with (
             patch("rvservices.twitter_service.utils.get_public_url", return_value=response),
             patch("rvservices.twitter_service.complete_media_replacement", side_effect=complete),
@@ -890,7 +891,7 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
             # RSS fetches each enclosure before staging its row: the first row is complete.
             if next(calls) == 1:
                 finalized.extend(self.in_another_connection(self.finalize_current_media))
-            return SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+            return FakeMediaResponse(self.png)
 
         with (
             patch("rvservices.rss_service.utils.get_public_url", side_effect=fetch),
@@ -917,7 +918,7 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
 
         def fetch(*_args, **_kwargs):
             finalized.extend(self.in_another_connection(self.finalize_current_media))
-            return SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+            return FakeMediaResponse(self.png)
 
         with (
             patch("rvservices.rss_service.utils.get_public_url", side_effect=fetch),
@@ -943,7 +944,7 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
             if next(calls) == 1:
                 finalized.extend(self.in_another_connection(self.finalize_current_media))
                 raise requests.ConnectionError("provider went away")
-            return SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+            return FakeMediaResponse(self.png)
 
         with (
             patch("rvservices.rss_service.utils.get_public_url", side_effect=fetch),
@@ -964,7 +965,7 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
             # Twitter stages the row before downloading into it, so it has no files yet.
             if not finalized:
                 finalized.extend(self.in_another_connection(self.finalize_current_media))
-            return SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+            return FakeMediaResponse(self.png)
 
         with patch("rvservices.twitter_service.utils.get_public_url", side_effect=fetch):
             result = mirror_twitter(specific_item=self.item)
@@ -994,7 +995,7 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
         RVItem.objects.filter(pk=self.item.pk).update(raw_data=json.dumps(raw_data))
         self.item.refresh_from_db()
         staging, finalized = self.finalize_before_staging("rvservices.flickr_service", at_call=0)
-        response = SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+        response = FakeMediaResponse(self.png)
 
         with (
             patch("rvservices.flickr_service._flickr_client", return_value=SimpleNamespace()),
@@ -1050,7 +1051,7 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
                 finalized.extend(self.in_another_connection(self.finalize_current_media))
             return written
 
-        response = SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+        response = FakeMediaResponse(self.png)
         with (
             patch("rvservices.twitter_service.utils.get_public_url", return_value=response),
             patch("rvservices.twitter_service._write_media_content", side_effect=write),
@@ -1095,7 +1096,7 @@ class ProviderPassLockTests(MCPTestMixin, TransactionTestCase):
         self.assertEqual(late_writes, [])
 
     def fake_fetch(self, module):
-        response = SimpleNamespace(content=self.png, raise_for_status=lambda: None)
+        response = FakeMediaResponse(self.png)
         return patch(f"{module}.utils.get_public_url", return_value=response)
 
     def test_twitter_writers_leave_a_finalizable_row_alone(self):
