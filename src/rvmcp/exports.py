@@ -19,7 +19,7 @@ from rvsite.models import RVDomain, RVItem, RVLink, RVMedia, RVService
 
 from .capabilities import _generated_root, delete_controlled_artifact, serialize_link, serialize_media
 from .jobs import enqueue_job
-from .models import MCPAuditRecord, MCPExportSnapshot, MCPExportSnapshotRecord
+from .models import MCPAuditRecord, MCPExportSnapshot, MCPExportSnapshotRecord, MCPJob
 from .services import (
     MCPServiceError,
     accessible_domain_ids,
@@ -424,12 +424,22 @@ def build_export_artifact(job, report):
     job.artifact_size = destination.stat().st_size
     job.artifact_expires_at = timezone.now() + timedelta(seconds=settings.MCP_ARTIFACT_TTL_SECONDS)
     job.progress_total = count
-    job.save(
-        update_fields=[
-            "artifact_path", "artifact_sha256", "artifact_size", "artifact_expires_at",
-            "progress_total", "updated_at",
-        ]
+    # Only the attempt that still holds the lease may record its file. A stale attempt
+    # (its lease expired and another worker took the job) removes what it wrote, so no
+    # unreferenced file is left behind and the live attempt's fields are not overwritten.
+    recorded = MCPJob.objects.filter(
+        pk=job.pk, status=MCPJob.Status.RUNNING, lease_token=job.lease_token,
+    ).update(
+        artifact_path=job.artifact_path,
+        artifact_sha256=job.artifact_sha256,
+        artifact_size=job.artifact_size,
+        artifact_expires_at=job.artifact_expires_at,
+        progress_total=count,
+        updated_at=timezone.now(),
     )
+    if not recorded:
+        destination.unlink(missing_ok=True)
+        raise MCPServiceError("lease_lost", "This export attempt no longer holds the job.", retryable=True)
     return {
         "record_count": count,
         "sha256": job.artifact_sha256,

@@ -353,3 +353,108 @@ class MCPHousekeepingTests(TestCase):
         call_command("purge_mcp_state", stdout=output)
         self.assertFalse(MCPIdempotencyRecord.objects.exists())
         self.assertIn("idempotency_records=1", output.getvalue())
+
+
+class MCPHousekeepingRobustnessTests(TestCase):
+    """Failure isolation, stale export attempts and orphaned files."""
+
+    setUp = MCPHousekeepingTests.setUp
+    past = MCPHousekeepingTests.past
+    run_export = MCPHousekeepingTests.run_export
+    export_files = MCPHousekeepingTests.export_files
+
+    def test_worker_still_runs_jobs_when_the_cleanup_fails(self):
+        from django.db import OperationalError
+
+        with private_storage(), patch(
+            "rvmcp.housekeeping.release_finished_payloads", side_effect=OperationalError("database is locked"),
+        ), self.assertLogs("rvmcp.housekeeping", level="ERROR"):
+            job = submit_export(self.client_record, self.domain.id)
+            call_command("run_mcp_jobs", once=True, stdout=io.StringIO())
+            job.refresh_from_db()
+        self.assertEqual(job.status, MCPJob.Status.SUCCEEDED)
+
+    def test_one_failed_step_does_not_skip_the_others(self):
+        MCPIdempotencyRecord.objects.create(
+            client=self.client_record, operation="bulk_upsert_items", key="old",
+            request_hash="0" * 64, response={"ok": True}, expires_at=self.past(),
+        )
+        with patch("rvmcp.housekeeping.purge_expired_media_uploads", side_effect=RuntimeError("boom")), \
+                self.assertLogs("rvmcp.housekeeping", level="ERROR"):
+            counts = purge_expired_mcp_state()
+        self.assertIsNone(counts["media_uploads"])
+        self.assertEqual(counts["idempotency_records"], 1)
+
+    def test_a_stale_export_attempt_removes_its_file_instead_of_recording_it(self):
+        from .exports import build_export_artifact
+
+        with private_storage() as (_data_root, generated_root):
+            job = submit_export(self.client_record, self.domain.id)
+            stale = MCPJob.objects.get(pk=job.pk)
+            stale.status = MCPJob.Status.RUNNING
+            stale.lease_token = "stale"
+            MCPJob.objects.filter(pk=job.pk).update(status=MCPJob.Status.RUNNING, lease_token="current")
+            with self.assertRaises(MCPServiceError) as raised:
+                build_export_artifact(stale, lambda **_progress: None)
+            self.assertEqual(raised.exception.code, "lease_lost")
+            self.assertEqual(self.export_files(generated_root), [])
+            job.refresh_from_db()
+            self.assertEqual(job.artifact_path, "")
+
+    def test_unreferenced_old_export_files_are_removed(self):
+        import os
+
+        with private_storage() as (data_root, generated_root):
+            kept = self.run_export()
+            folder = generated_root / "exports" / str(self.domain.id)
+            orphan = folder / "job-999-abc.ndjson"
+            temporary = folder / ".export-abc123"
+            recent = folder / "job-998-def.ndjson"
+            unrelated = folder / "notes.txt"
+            outside = data_root / "outside.ndjson"
+            for path in (orphan, temporary, recent, unrelated, outside):
+                path.write_text("x")
+            link = folder / "job-997-link.ndjson"
+            link.symlink_to(outside)
+            old = timezone.now().timestamp() - 2 * 24 * 60 * 60
+            for path in (orphan, temporary, unrelated, generated_root / kept.artifact_path):
+                os.utime(path, (old, old))
+            os.utime(link, (old, old), follow_symlinks=False)
+
+            counts = purge_expired_mcp_state()
+
+            self.assertEqual(counts["orphaned_export_files"], 2)
+            self.assertFalse(orphan.exists() or temporary.exists())
+            for path in (recent, unrelated, outside, generated_root / kept.artifact_path):
+                self.assertTrue(path.exists(), path)
+            self.assertTrue(link.is_symlink())
+
+    def test_absolute_artifact_path_outside_generated_storage_is_never_deleted(self):
+        with private_storage() as (data_root, _generated_root):
+            outside = data_root / "outside.ndjson"
+            outside.write_text("keep")
+            job = self.run_export()
+            MCPJob.objects.filter(pk=job.pk).update(artifact_path=str(outside), artifact_expires_at=self.past())
+            with self.assertLogs("rvmcp.housekeeping", level="WARNING"):
+                purge_expired_mcp_state()
+            self.assertEqual(outside.read_text(), "keep")
+            job.refresh_from_db()
+            self.assertEqual(job.artifact_path, "")
+
+    def test_confirming_a_purged_preview_returns_not_found(self):
+        from .destruction import confirm_delete
+
+        preview = preview_delete(self.client_record, self.domain.id, "items", [self.item.id])
+        MCPDestructivePreview.objects.filter(pk=preview["id"]).update(expires_at=self.past())
+        purge_expired_mcp_state()
+        with self.assertRaises(MCPServiceError) as raised:
+            confirm_delete(self.client_record, preview["id"], preview["confirmation_token"])
+        self.assertEqual(raised.exception.code, "not_found")
+        self.assertTrue(RVItem.objects.filter(pk=self.item.pk).exists())
+
+    def test_worker_scans_for_older_payloads_only_on_its_first_cleanup(self):
+        with patch("rvmcp.management.commands.run_mcp_jobs.purge_expired_mcp_state") as purge, \
+                patch("rvmcp.management.commands.run_mcp_jobs.time.monotonic", side_effect=[0, 61, 200]), \
+                patch("rvmcp.management.commands.run_mcp_jobs.run_one_job", side_effect=[True, True, False]):
+            call_command("run_mcp_jobs", max_jobs=2, stdout=io.StringIO())
+        self.assertEqual([call.kwargs["finished_payloads"] for call in purge.call_args_list], [True, False])

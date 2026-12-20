@@ -1,3 +1,4 @@
+import logging
 import socket
 import time
 import uuid
@@ -6,6 +7,8 @@ from django.core.management.base import BaseCommand, CommandError
 
 from rvmcp.housekeeping import purge_expired_mcp_state
 from rvmcp.jobs import run_one_job
+
+logger = logging.getLogger(__name__)
 
 
 class Command(BaseCommand):
@@ -30,10 +33,18 @@ class Command(BaseCommand):
 
         processed = 0
         next_cleanup = 0
+        first_cleanup = True
         while True:
             now = time.monotonic()
             if now >= next_cleanup:
-                purge_expired_mcp_state()
+                # Cleanup never stops the worker: a failure is logged and retried next minute.
+                # Finished jobs' payloads are released when they finish, so only the first
+                # cleanup scans for older ones.
+                try:
+                    purge_expired_mcp_state(finished_payloads=first_cleanup)
+                except Exception:
+                    logger.exception("MCP cleanup failed")
+                first_cleanup = False
                 next_cleanup = now + 60
             claimed = run_one_job(worker_id)
             if claimed:

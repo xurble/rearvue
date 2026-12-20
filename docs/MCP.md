@@ -252,7 +252,7 @@ The archive reads MCP originals and posters from private generated storage throu
 
 `rearvue_v1_export_json` returns deterministic records ordered by record family and stable integer ID. Filters support `domain_ids`, `kinds`, and a timezone-aware `updated_after`. The first page materializes the normalized records under database locks; its opaque cursor binds that immutable server-side snapshot to the client and filters. Later source updates therefore cannot add, omit, or change records between pages. Snapshot creation reads and locks at most `MCP_MAX_EXPORT_SNAPSHOT_RECORDS` source rows, including parent rows needed to prevent dependent inserts; larger selections return `limit_exceeded` and must use the asynchronous NDJSON export. Snapshots expire after `MCP_EXPORT_SNAPSHOT_TTL_SECONDS` (24 hours by default). A snapshot is removed when its last page is read, and an expired one by the scheduled cleanup or the next export that creates a snapshot. Families are domains, services, items, media manifests, and links. Media manifests contain authenticated download references, never stored paths. Service configuration, credentials, state, bearer tokens, Django users, settings, and signing material are excluded.
 
-`rearvue_v1_submit_export` creates a durable single-domain NDJSON job. The worker writes atomically under `MCP_GENERATED_ROOT/exports`, computes a SHA-256 checksum and byte size, records resumability metadata and expiry, and exposes `/mcp-download/jobs/<id>/` only to the client that submitted the job. The artifact expires after `MCP_ARTIFACT_TTL_SECONDS` (24 hours by default); the scheduled cleanup then deletes the file and the job reports `artifact: null`. A retried attempt deletes the file an earlier attempt wrote before writing its own. ZIP packaging is not supported.
+`rearvue_v1_submit_export` creates a durable single-domain NDJSON job. The worker writes atomically under `MCP_GENERATED_ROOT/exports`, computes a SHA-256 checksum and byte size, records resumability metadata and expiry, and exposes `/mcp-download/jobs/<id>/` only to the client that submitted the job. The artifact expires after `MCP_ARTIFACT_TTL_SECONDS` (24 hours by default); the scheduled cleanup then deletes the file and the job reports `artifact: null`. A retried attempt deletes the file an earlier attempt wrote before writing its own, and an attempt that has lost its lease to another worker deletes its own file instead of recording it. ZIP packaging is not supported.
 
 Example incremental export:
 
@@ -319,7 +319,7 @@ The worker dispatches only names present in the in-process operation registry; s
 
 ### Retention and cleanup
 
-The worker runs a cleanup when it starts and then about once a minute. Deployments that do not keep a worker running can run the same cleanup from cron:
+The worker runs a cleanup when it starts and then about once a minute. A cleanup step that fails is logged and retried on the next run; it never stops the worker or the other steps. Deployments that do not keep a worker running can run the same cleanup from cron:
 
 ```shell
 cd src
@@ -331,11 +331,12 @@ The cleanup is safe to run repeatedly and alongside workers. Each run removes:
 | State | Removed |
 | --- | --- |
 | Export artifact files under `MCP_GENERATED_ROOT/exports` | After `artifact_expires_at`. The job keeps its result but no longer reports an artifact. A file whose deletion fails is retried on the next run. |
+| Unreferenced export files (`job-*.ndjson` and `.export-*` temporary files) | Once older than `MCP_ARTIFACT_TTL_SECONDS`: files left by a worker stopped mid-write or by earlier releases. |
 | Export snapshots | After `MCP_EXPORT_SNAPSHOT_TTL_SECONDS`, if not already removed when their last page was read. |
 | Idempotency records and their stored responses | After `MCP_IDEMPOTENCY_TTL_SECONDS`. |
 | Deletion previews | After `MCP_DESTRUCTIVE_PREVIEW_TTL_SECONDS`, whether used or not. |
-| Incomplete media uploads | After `MCP_MEDIA_UPLOAD_TTL_SECONDS`. |
-| Twitter archive content in finished job payloads | Normally when the job finishes; the cleanup also catches jobs finished before this behavior existed. |
+| Media upload sessions, finished or not | After `MCP_MEDIA_UPLOAD_TTL_SECONDS`. |
+| Twitter archive content in finished job payloads | When the job finishes. The worker's first cleanup and `purge_mcp_state` also catch jobs finished before this behavior existed. |
 
 File cleanup uses the same controlled-path checks as deletion: it never follows symlinks or removes anything outside `MCP_GENERATED_ROOT`. An artifact reference that fails those checks is dropped without touching the file and logged. Job rows and audit records are not removed.
 

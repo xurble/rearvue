@@ -62,6 +62,7 @@ def release_finished_payloads():
             holds_transient |= Q(payload__has_key=key)
         job_ids = list(
             MCPJob.objects.filter(holds_transient, operation=operation, status__in=TERMINAL_STATUSES)
+            .order_by()
             .values_list("id", flat=True)
         )
         for job_id in job_ids:
