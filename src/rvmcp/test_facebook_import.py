@@ -11,16 +11,20 @@ from unittest import skipUnless
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
+from django.contrib.messages import get_messages
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.template.loader import render_to_string
 from django.test import Client, TestCase, override_settings
+from django.urls import reverse
 from django.utils import timezone
 from PIL import Image
 
 from rvservices.facebook_service import find_facebook_links
-from rvsite.models import RVDomain, RVItem, RVLink, RVMedia, RVService
+from rvsite.models import ARCHIVE_MEDIA_PENDING, RVDomain, RVItem, RVLink, RVMedia, RVService
 
 from .facebook_import import (
+    MAXIMUM_ENTRY_DEPTH,
+    _nesting_depth,
     attachment_key,
     import_facebook_posts,
     media_path,
@@ -29,9 +33,10 @@ from .facebook_import import (
     repair_text,
     submit_facebook_archive,
 )
+from .housekeeping import purge_expired_mcp_state
 from .jobs import run_one_job
 from .models import ArchiveMediaUpload, MCPClient, MCPJob
-from .services import MCPServiceError
+from .services import MCPServiceError, create_item
 
 NAME = "Pat Example"
 ROOT = "your_facebook_activity/posts/media"
@@ -186,7 +191,7 @@ class FacebookSelectionTests(FacebookTestMixin, TestCase):
             "posts/media/Mobile/a.jpg", "posts/media/Mobile/b.jpg", "posts/media/Mobile/c.jpg",
         ])
         self.assertEqual(len(raw["entries"]), 2)
-        self.assertEqual(item.mirror_state, 0)
+        self.assertEqual(item.mirror_state, ARCHIVE_MEDIA_PENDING)
 
     def test_different_posts_sharing_a_timestamp_get_distinct_ids(self):
         posts = [entry(2000, "updated his status.", "First"), entry(2000, "updated his status.", "Second")]
@@ -955,15 +960,38 @@ class FacebookModerationTests(FacebookTestMixin, TestCase):
             ids.update(item.pk for item in day_items)
         return ids
 
+    def hand_made_item(self):
+        client = MCPClient(name="agent", scopes=["domain:owner"])
+        client.rotate_token()
+        client.save()
+        client.domains.add(self.domain)
+        return create_item(client, {
+            "service_id": self.service.id,
+            "item_id": "by-hand",
+            "datetime_created": "2020-01-02T03:04:05+00:00",
+            "title": "",
+            "caption": "Written by hand",
+            "raw_data": {"source": "mcp"},
+        })
+
     def test_pending_posts_are_in_no_moderation_list_or_same_day_group(self):
-        RVItem.objects.filter(pk=self.released.pk).update(date_created=self.pending.date_created)
-        for status in ("unmoderated", "held", "moderated", "all"):
+        RVService.objects.filter(pk=self.service.pk).update(hide_unmoderated=True)
+        other_pending = self.item(1001)
+        moderated = self.hand_made_item()
+        RVItem.objects.filter(pk__in=[other_pending.pk, moderated.pk]).update(moderated=True)
+        RVItem.objects.filter(pk__in=[other_pending.pk, moderated.pk, self.released.pk]).update(
+            date_created=self.pending.date_created,
+        )
+        shown_under = {"unmoderated": self.released, "held": self.released, "moderated": moderated, "all": moderated}
+        for status, control in shown_under.items():
             for same_day in ("0", "1"):
                 with self.subTest(status=status, same_day=same_day):
-                    self.assertNotIn(self.pending.pk, self.listed(status, same_day))
-        self.assertIn(self.released.pk, self.listed("all", "1"))
+                    listed = self.listed(status, same_day)
+                    self.assertIn(control.pk, listed)
+                    self.assertNotIn(self.pending.pk, listed)
+                    self.assertNotIn(other_pending.pk, listed)
 
-    def test_a_moderation_save_ignores_pending_posts(self):
+    def test_a_moderation_save_skips_pending_posts_with_a_warning(self):
         response = self.owner_client.post(
             "/rvadmin/moderate/?status=all",
             {f"decision_{self.pending.pk}": "public", f"decision_{self.released.pk}": "public"},
@@ -973,6 +1001,34 @@ class FacebookModerationTests(FacebookTestMixin, TestCase):
         self.released.refresh_from_db()
         self.assertFalse(self.pending.moderated)
         self.assertTrue(self.released.moderated)
+        notices = [(message.level_tag, str(message)) for message in get_messages(response.wsgi_request)]
+        self.assertIn(("success", "Saved 1 post."), notices)
+        self.assertIn("warning", [level for level, _text in notices])
+        self.assertIn("Skipped 1 Facebook post", next(text for level, text in notices if level == "warning"))
+
+    def test_hand_made_facebook_items_are_moderated_and_shown_like_any_other(self):
+        RVService.objects.filter(pk=self.service.pk).update(hide_unmoderated=True)
+        item = self.hand_made_item()
+        self.assertEqual(item.mirror_state, 0)
+        self.assertFalse(item.is_awaiting_archive_media)
+        self.assertIn(item.pk, self.listed("unmoderated"))
+        self.assertIn(item.pk, self.listed("held"))
+        self.assertFalse(RVItem.objects.publicly_visible().filter(pk=item.pk).exists())
+
+        self.owner_client.post("/rvadmin/moderate/?status=held", {f"decision_{item.pk}": "public"})
+        item.refresh_from_db()
+        self.assertEqual((item.moderated, item.public), (True, True))
+        self.assertTrue(RVItem.objects.publicly_visible().filter(pk=item.pk).exists())
+        self.assertTrue(item.is_publicly_visible)
+        self.assertIn(item.pk, self.listed("moderated"))
+
+    def test_a_pending_post_whose_record_was_replaced_is_released_to_moderation(self):
+        RVItem.objects.filter(pk=self.pending.pk).update(raw_data=json.dumps({"source": "mcp"}))
+        self.assertNotIn(self.pending.pk, self.listed("unmoderated"))
+        import_facebook_posts(self.service, archive(), {"text_only": True})
+        self.pending.refresh_from_db()
+        self.assertEqual(self.pending.mirror_state, 2)
+        self.assertIn(self.pending.pk, self.listed("unmoderated"))
 
     def test_a_post_moderated_while_pending_is_released_as_decided(self):
         RVItem.objects.filter(service=self.service).delete()
@@ -987,8 +1043,6 @@ class FacebookModerationTests(FacebookTestMixin, TestCase):
         self.assertTrue(item.public)
 
     def test_deeply_nested_json_is_a_clean_validation_error(self):
-        from django.urls import reverse
-
         body = "[" * 100_000
         response = self.owner_client.post(
             reverse("facebook_import", args=(self.service.id,)), body, content_type="application/json",
@@ -997,6 +1051,32 @@ class FacebookModerationTests(FacebookTestMixin, TestCase):
         with self.assertRaises(MCPServiceError) as raised:
             import_facebook_posts(self.service, body.encode())
         self.assertEqual(raised.exception.code, "validation_error")
+
+    def test_an_entry_nested_deeper_than_the_limit_is_an_entry_failure(self):
+        # Deep enough to pass the JSON decoder but not the recursive upload_ip scrub.
+        deep = '{"timestamp": 1500000000, "title": "", "data": [' + "[" * 3000 + "]" * 3000 + "]}"
+        good = json.dumps(entry(1500000001, "updated his status.", "Still here"))
+        for depth, ok in ((MAXIMUM_ENTRY_DEPTH, True), (MAXIMUM_ENTRY_DEPTH + 1, False)):
+            nested = {"timestamp": 1500000002, "title": "", "data": []}
+            cursor = nested["data"]
+            for _level in range(depth - 2):
+                cursor.append([])
+                cursor = cursor[0]
+            with self.subTest(depth=depth):
+                self.assertEqual(_nesting_depth(nested, MAXIMUM_ENTRY_DEPTH) <= MAXIMUM_ENTRY_DEPTH, ok)
+
+        response = self.owner_client.post(
+            reverse("facebook_import", args=(self.service.id,)),
+            '{"options": {"text_only": true}, "entries": [' + deep + ", " + good + "]}",
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        failures = response.json()["failures"]
+        self.assertEqual([(failure["index"], failure["code"]) for failure in failures], [(0, "validation_error")])
+        self.assertTrue(RVItem.objects.filter(service=self.service, item_id="1500000001").exists())
+
+        result = import_facebook_posts(self.service, ("[" + deep + ", " + good + "]").encode())
+        self.assertEqual([(failure["index"], failure["code"]) for failure in result["failures"]], [(0, "validation_error")])
 
 
 class FacebookJobPayloadTests(FacebookTestMixin, TestCase):
@@ -1021,6 +1101,15 @@ class FacebookJobPayloadTests(FacebookTestMixin, TestCase):
         job.refresh_from_db()
         self.assertEqual(job.status, MCPJob.Status.FAILED)
         self.assertNotIn("archive_base64", job.payload)
+
+    def test_scheduled_cleanup_purges_staging_by_the_time_it_is_given(self):
+        import_facebook_posts(self.service, archive())
+        item = self.item(1003)
+        receive_media_chunk(self.service, item.pk, attachment_key("posts/media/Mobile/e.jpg"), 0, 100, b"x")
+        purge_expired_mcp_state(now=timezone.now())
+        self.assertTrue(ArchiveMediaUpload.objects.exists())
+        purge_expired_mcp_state(now=timezone.now() + timedelta(days=30))
+        self.assertFalse(ArchiveMediaUpload.objects.exists())
 
     def test_the_worker_purges_expired_facebook_staging(self):
         from django.core.management import call_command

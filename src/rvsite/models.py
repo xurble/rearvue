@@ -168,9 +168,12 @@ class RVRelatedLink(PresentationLink):
 # Not yet moderated, from a service whose owner wants posts held until reviewed.
 HELD_FOR_MODERATION = models.Q(moderated=False, service__hide_unmoderated=True)
 
-# A Facebook archive post whose media is still being uploaded. Facebook posts are
-# mostly friends-only, so none of a post is shown before its files arrive.
-AWAITING_ARCHIVE_MEDIA = models.Q(service__type="facebook", mirror_state=0)
+# ``mirror_state`` of a Facebook archive post whose media is still being uploaded. Only the
+# archive importer sets it: an item created any other way starts at 0 and is moderated and
+# shown like any other. Facebook posts are mostly friends-only, so none of such a post is
+# shown, or offered for moderation, before its files arrive.
+ARCHIVE_MEDIA_PENDING = -1
+AWAITING_ARCHIVE_MEDIA = models.Q(mirror_state=ARCHIVE_MEDIA_PENDING)
 
 
 class RVItemQuerySet(models.QuerySet):
@@ -274,7 +277,7 @@ class RVItem(RevisionedModel):
     @property
     def is_awaiting_archive_media(self):
         """Mirrors ``AWAITING_ARCHIVE_MEDIA`` for a single loaded item."""
-        return self.service.type == "facebook" and self.mirror_state == 0
+        return self.mirror_state == ARCHIVE_MEDIA_PENDING
 
     @property
     def is_publicly_visible(self):

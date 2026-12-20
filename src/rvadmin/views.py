@@ -128,17 +128,24 @@ def moderate(request):
                     continue
 
         # A Facebook post still waiting for its files is never listed, so a decision for one
-        # can only come from a stale page: it is ignored rather than judged on its caption.
-        items = RVItem.objects.filter(domain=request.domain, id__in=decisions).exclude(AWAITING_ARCHIVE_MEDIA)
+        # can only come from a stale page: it is skipped rather than judged on its caption.
+        items = RVItem.objects.filter(domain=request.domain, id__in=decisions)
         saved = 0
         with transaction.atomic():
-            for item in items.select_for_update():
+            waiting = items.filter(AWAITING_ARCHIVE_MEDIA).count()
+            for item in items.exclude(AWAITING_ARCHIVE_MEDIA).select_for_update():
                 item.moderated = True
                 item.public = decisions[item.id]
                 item.save(update_fields=["moderated", "public"])
                 saved += 1
 
         messages.success(request, f"Saved {saved} post{'' if saved == 1 else 's'}.")
+        if waiting:
+            messages.warning(
+                request,
+                f"Skipped {waiting} Facebook post{'' if waiting == 1 else 's'} still waiting for "
+                "media files; they can be moderated once their upload finishes.",
+            )
         return HttpResponseRedirect(request.get_full_path())
 
     # Absent means on; the form sends same_day=0 (then 1 if checked), so the

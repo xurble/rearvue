@@ -1,7 +1,7 @@
 """Import posts and media from a Facebook JSON export.
 
 The admin folder upload and the MCP tool share ``import_facebook_posts``. Posts with media
-are created pending (``mirror_state`` 0) and released once every attached file is stored or
+are created pending (``mirror_state`` ``ARCHIVE_MEDIA_PENDING``) and released once every attached file is stored or
 rejected. The admin page sends files through ``receive_media_chunk``; MCP clients use the
 generic chunked media upload and ``finalize_item_media``.
 """
@@ -24,7 +24,7 @@ from django.utils import timezone
 from PIL import Image
 
 from rvsite.captions import sanitize_caption_html
-from rvsite.models import RVItem, RVLink, RVService
+from rvsite.models import ARCHIVE_MEDIA_PENDING, RVItem, RVLink, RVService
 
 from .archive_import import maximum_archive_bytes
 from .capabilities import (
@@ -51,6 +51,9 @@ OPTION_NAMES = ("text_only", "reposts_without_commentary", "reposts_with_comment
 MEDIA_MARKER = "posts/media/"
 MAXIMUM_MEDIA_PATH_LENGTH = 1024
 MAXIMUM_TIMESTAMP = 2**33
+# Real exports nest about a dozen levels deep. Anything far deeper is refused before the
+# recursive copy that strips ``upload_ip`` could exhaust Python's recursion limit.
+MAXIMUM_ENTRY_DEPTH = 64
 
 # The options a category needs before it is imported. ``None`` means it never is.
 CATEGORY_REQUIREMENTS = {
@@ -190,9 +193,30 @@ def _valid_timestamp(value):
     return isinstance(value, int) and not isinstance(value, bool) and 0 < value < MAXIMUM_TIMESTAMP
 
 
+def _nesting_depth(value, limit):
+    """How deeply ``value`` nests, counting up to ``limit + 1``; iterative, so never recursing."""
+    deepest = 0
+    stack = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if isinstance(current, dict):
+            children = current.values()
+        elif isinstance(current, list):
+            children = current
+        else:
+            continue
+        deepest = max(deepest, depth)
+        if deepest > limit:
+            break
+        stack.extend((child, depth + 1) for child in children)
+    return deepest
+
+
 def _valid_entry(entry):
     if not isinstance(entry, dict):
         raise MCPServiceError("validation_error", "Record must be an object.")
+    if _nesting_depth(entry, MAXIMUM_ENTRY_DEPTH) > MAXIMUM_ENTRY_DEPTH:
+        raise MCPServiceError("validation_error", "Record is nested too deeply.")
     if not _valid_timestamp(entry.get("timestamp")):
         raise MCPServiceError("validation_error", "Record timestamp is invalid.")
     for field in ("attachments", "data"):
@@ -442,12 +466,16 @@ def release_if_complete(item, options):
     imports count it as already imported instead of creating it and asking for its files
     again. One the owner has edited or moderated while it was pending is released as is.
     """
-    if item.mirror_state != 0:
+    if item.mirror_state != ARCHIVE_MEDIA_PENDING:
         return "released"
     raw = _raw(item)
     if raw is None:
-        # Changed since import (for example through MCP): leave it for its owner to finish.
-        return "pending"
+        # Its record was replaced since import (for example through MCP), so its files can no
+        # longer be matched. Release it to normal moderation rather than hide it for good.
+        item.mirror_state = 2
+        item.save(update_fields=["mirror_state"])
+        item.archive_media_uploads.all().delete()
+        return "released"
     keys = set(_attachment_keys(raw))
     stored = set(
         item.rvmedia_set.filter(mcp_attachment_key__in=keys)
@@ -480,7 +508,7 @@ def release_if_complete(item, options):
 def pending_files(item):
     """The attachments a pending item still needs, with bytes already staged for each."""
     raw = _raw(item)
-    if item.mirror_state != 0 or raw is None:
+    if item.mirror_state != ARCHIVE_MEDIA_PENDING or raw is None:
         return []
     stored = set(item.rvmedia_set.exclude(mcp_content_sha256="").values_list("mcp_attachment_key", flat=True))
     uploads = {upload.attachment_key: upload for upload in item.archive_media_uploads.all()}
@@ -536,7 +564,7 @@ def import_facebook_posts(service, records, options=None, report=None):
                     item = RVItem.objects.create(
                         service=service,
                         item_id=new_id,
-                        mirror_state=0 if raw["attachments"] else _released_state(None, raw),
+                        mirror_state=ARCHIVE_MEDIA_PENDING if raw["attachments"] else _released_state(None, raw),
                         **values,
                     )
                     _ensure_link(item, raw)
@@ -611,7 +639,7 @@ def purge_archive_uploads(now=None):
     removed = 0
     for stale in (
         ArchiveMediaUpload.objects.filter(status=ArchiveMediaUpload.Status.STAGING, expires_at__lte=now),
-        ArchiveMediaUpload.objects.exclude(item__mirror_state=0),
+        ArchiveMediaUpload.objects.exclude(item__mirror_state=ARCHIVE_MEDIA_PENDING),
     ):
         _total, per_model = stale.delete()
         removed += per_model.get(ArchiveMediaUpload._meta.label, 0)
@@ -666,7 +694,7 @@ def receive_media_chunk(service, item_id, key, offset, size, data, options=None)
         raw = _raw(item) if item is not None else None
         if raw is None or key not in _attachment_keys(raw):
             raise MCPServiceError("not_found", "This post does not have that attachment.", path="key")
-        if item.mirror_state != 0:
+        if item.mirror_state != ARCHIVE_MEDIA_PENDING:
             return {"ok": True, "status": "not_needed", "item_status": "released"}
         if item.rvmedia_set.filter(mcp_attachment_key=key).exclude(mcp_content_sha256="").exists():
             return {"ok": True, "status": "stored", "item_status": release_if_complete(item, options)}
