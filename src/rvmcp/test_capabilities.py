@@ -12,6 +12,7 @@ from django.test import TestCase, override_settings
 from django.utils import timezone
 from PIL import Image
 
+from rearvue.testing import FakeMediaResponse
 from rvsite.models import RVDomain, RVItem, RVLink, RVMedia, RVService
 
 from .archive_import import import_twitter_archive, submit_twitter_archive
@@ -524,7 +525,7 @@ class MCPCapabilityTests(TestCase):
 
     @patch("rvservices.twitter_service.utils.get_public_url")
     def test_media_mirror_rejects_twitter_content_type_path_traversal(self, get_public_url):
-        response = Mock(content=b"attacker-content")
+        response = FakeMediaResponse(b"attacker-content")
         self.item.raw_data = json.dumps(
             {
                 "entities": {

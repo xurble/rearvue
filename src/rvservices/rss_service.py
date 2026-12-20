@@ -159,14 +159,13 @@ def mirror_rss(specific_item=None):
 
 
 def _mirror_rss_enclosure(item, enclosure):
-    response = utils.get_public_url(enclosure.href, timeout=30)
-    response.raise_for_status()
+    content = utils.download_public_media(enclosure.href)
 
     media = stage_provider_media(item)
     extension = enclosure.type.split("/")[-1]
     output_path = media.make_original_path(extension)
     media.save(update_fields=["original_media"])
-    target_path = utils.write_media_content(output_path, response.content)
+    target_path = utils.write_media_content(output_path, content)
 
     if enclosure.type.startswith("image/"):
         media.media_type = 1

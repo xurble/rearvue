@@ -7,14 +7,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import requests
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
 from django.template.loader import render_to_string
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 
+from rearvue.testing import FakeMediaResponse
 from rearvue.utils import (
+    MediaTooLargeError,
     _resolve_domain,
     admin_page,
+    download_public_media,
     get_public_url,
     page,
     validate_public_http_url,
@@ -98,6 +102,72 @@ class PublicUrlTests(SimpleTestCase):
         returned.close()
         response_close.assert_called_once()
         session.return_value.close.assert_called_once()
+
+
+@override_settings(MIRROR_MAX_MEDIA_BYTES=8)
+class DownloadPublicMediaTests(SimpleTestCase):
+    def download(self, response, **options):
+        with patch("rearvue.utils.get_public_url", return_value=response) as fetch:
+            try:
+                return download_public_media("https://cdn.example.com/media.mp4", **options)
+            finally:
+                fetch.assert_called_once_with(
+                    "https://cdn.example.com/media.mp4",
+                    timeout=options.get("timeout", 30),
+                    stream=True,
+                )
+
+    def test_body_within_the_limit_is_returned(self):
+        response = FakeMediaResponse(chunks=[b"1234", b"5678"], headers={"Content-Length": "8"})
+
+        self.assertEqual(self.download(response), b"12345678")
+        self.assertTrue(response.closed)
+
+    def test_declared_length_over_the_limit_is_rejected_before_reading(self):
+        response = FakeMediaResponse(chunks=[b"123456789"], headers={"Content-Length": "9"})
+
+        with self.assertRaises(MediaTooLargeError):
+            self.download(response)
+        self.assertEqual(response.chunks_read, 0)
+        self.assertTrue(response.closed)
+
+    def test_undeclared_body_is_abandoned_once_it_passes_the_limit(self):
+        response = FakeMediaResponse(chunks=[b"12345", b"6789", b"never read"])
+
+        with self.assertRaises(MediaTooLargeError):
+            self.download(response)
+        self.assertEqual(response.chunks_read, 2)
+        self.assertTrue(response.closed)
+
+    def test_body_longer_than_its_declared_length_is_abandoned(self):
+        response = FakeMediaResponse(
+            chunks=[b"12345", b"6789", b"never read"], headers={"Content-Length": "4"}
+        )
+
+        with self.assertRaises(MediaTooLargeError):
+            self.download(response)
+        self.assertEqual(response.chunks_read, 2)
+
+    def test_invalid_declared_length_is_rejected(self):
+        for declared in ("-1", "many"):
+            with self.subTest(declared=declared):
+                response = FakeMediaResponse(b"1", headers={"Content-Length": declared})
+
+                with self.assertRaisesMessage(ValueError, "invalid content length"):
+                    self.download(response)
+                self.assertTrue(response.closed)
+
+    def test_http_error_closes_the_response(self):
+        response = FakeMediaResponse(b"missing", status_code=404)
+
+        with self.assertRaises(requests.HTTPError):
+            self.download(response)
+        self.assertTrue(response.closed)
+
+    def test_explicit_limit_and_timeout_override_the_defaults(self):
+        response = FakeMediaResponse(b"123456789")
+
+        self.assertEqual(self.download(response, max_bytes=9, timeout=120), b"123456789")
 
 
 class WriteMediaContentTests(SimpleTestCase):
