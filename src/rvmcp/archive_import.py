@@ -184,6 +184,9 @@ def run_twitter_archive_job(job, report):
     ).first()
     if service is None:
         raise MCPServiceError("not_found", "Twitter service no longer exists.")
+    if "archive_base64" not in job.payload:
+        # The archive is removed when the job finishes; it cannot run again.
+        raise MCPServiceError("archive_unavailable", "The archive is no longer stored; submit it again.")
     try:
         archive = base64.b64decode(job.payload.get("archive_base64", ""), validate=True)
     except (ValueError, binascii.Error) as exc:

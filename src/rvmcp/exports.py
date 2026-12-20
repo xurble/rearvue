@@ -2,6 +2,7 @@ import base64
 import binascii
 import hashlib
 import json
+import logging
 import os
 import secrets
 import tempfile
@@ -16,7 +17,7 @@ from django.utils.dateparse import parse_datetime
 
 from rvsite.models import RVDomain, RVItem, RVLink, RVMedia, RVService
 
-from .capabilities import _generated_root, serialize_link, serialize_media
+from .capabilities import _generated_root, delete_controlled_artifact, serialize_link, serialize_media
 from .jobs import enqueue_job
 from .models import MCPAuditRecord, MCPExportSnapshot, MCPExportSnapshotRecord
 from .services import (
@@ -31,6 +32,7 @@ from .services import (
     serialize_service,
 )
 
+logger = logging.getLogger(__name__)
 EXPORT_KINDS = ("domains", "services", "items", "media_manifest", "links")
 ASYNC_EXPORT_BATCH_SIZE = 500
 
@@ -371,7 +373,22 @@ def _write_async_export_records(handle, digest, client, normalized):
     return count
 
 
+def _discard_previous_artifact(job):
+    """Remove the artifact an earlier, unsuccessful attempt of this job wrote."""
+    if not job.artifact_path:
+        return
+    error = delete_controlled_artifact(job.artifact_path)
+    if error:
+        logger.warning("MCP export artifact cleanup failed", extra={"job_id": job.pk, "code": error})
+    job.artifact_path = ""
+    job.artifact_sha256 = ""
+    job.artifact_size = 0
+    job.artifact_expires_at = None
+    job.save(update_fields=["artifact_path", "artifact_sha256", "artifact_size", "artifact_expires_at", "updated_at"])
+
+
 def build_export_artifact(job, report):
+    _discard_previous_artifact(job)
     root, _data_root = _generated_root()
     folder = root / "exports" / str(job.domain_id)
     folder.mkdir(parents=True, exist_ok=True)

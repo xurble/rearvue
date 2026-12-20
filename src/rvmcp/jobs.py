@@ -9,7 +9,7 @@ from typing import Any
 
 from django.conf import settings
 from django.db import close_old_connections, transaction
-from django.db.models import F, Value
+from django.db.models import F, Q, Value
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
@@ -18,6 +18,10 @@ from .models import MCPClient, MCPJob
 logger = logging.getLogger(__name__)
 JobHandler = Callable[[MCPJob, Callable[..., None]], dict[str, Any] | None]
 JOB_REGISTRY: dict[str, JobHandler] = {}
+# Payload keys an operation needs only while the job may still run. They are
+# removed once the job reaches a terminal status.
+TRANSIENT_PAYLOAD_KEYS: dict[str, tuple[str, ...]] = {}
+TERMINAL_STATUSES = (MCPJob.Status.SUCCEEDED, MCPJob.Status.FAILED, MCPJob.Status.CANCELLED)
 
 
 @dataclass
@@ -27,7 +31,7 @@ class JobExecutionError(Exception):
     code: str = "job_failed"
 
 
-def register_job(operation: str):
+def register_job(operation: str, *, transient_payload_keys: tuple[str, ...] = ()):
     if not operation or len(operation) > 64:
         raise ValueError("Job operation names must be 1–64 characters.")
 
@@ -35,9 +39,39 @@ def register_job(operation: str):
         if operation in JOB_REGISTRY:
             raise RuntimeError(f"Duplicate MCP job operation: {operation}")
         JOB_REGISTRY[operation] = handler
+        if transient_payload_keys:
+            TRANSIENT_PAYLOAD_KEYS[operation] = tuple(transient_payload_keys)
         return handler
 
     return decorate
+
+
+def _retained_payload(operation, payload):
+    keys = TRANSIENT_PAYLOAD_KEYS.get(operation, ())
+    if not isinstance(payload, dict):
+        return {}
+    return {key: value for key, value in payload.items() if key not in keys}
+
+
+def release_finished_payloads():
+    """Remove transient payload keys from jobs that can no longer run."""
+    released = 0
+    for operation, keys in TRANSIENT_PAYLOAD_KEYS.items():
+        holds_transient = Q()
+        for key in keys:
+            holds_transient |= Q(payload__has_key=key)
+        job_ids = list(
+            MCPJob.objects.filter(holds_transient, operation=operation, status__in=TERMINAL_STATUSES)
+            .values_list("id", flat=True)
+        )
+        for job_id in job_ids:
+            job = MCPJob.objects.filter(pk=job_id).only("id", "payload").first()
+            if job is None:
+                continue
+            released += MCPJob.objects.filter(pk=job_id, status__in=TERMINAL_STATUSES).update(
+                payload=_retained_payload(operation, job.payload),
+            )
+    return released
 
 
 def registered_operations():
@@ -91,6 +125,8 @@ def recover_expired_jobs(now=None):
         leased_until=None,
         finished_at=now,
     )
+    if failed_count:
+        release_finished_payloads()
     return retry_count, failed_count
 
 
@@ -236,21 +272,24 @@ def _bounded_result(result):
 
 def _finish_success(job, result):
     now = timezone.now()
+    updates = {
+        "status": MCPJob.Status.SUCCEEDED,
+        "result": {**_bounded_result(result), "ok": True},
+        "progress_current": F("progress_total"),
+        "lease_owner": "",
+        "lease_token": "",
+        "leased_until": None,
+        "heartbeat_at": now,
+        "finished_at": now,
+    }
+    if job.operation in TRANSIENT_PAYLOAD_KEYS:
+        updates["payload"] = _retained_payload(job.operation, job.payload)
     updated = MCPJob.objects.filter(
         pk=job.pk,
         status=MCPJob.Status.RUNNING,
         lease_owner=job.lease_owner,
         lease_token=job.lease_token,
-    ).update(
-        status=MCPJob.Status.SUCCEEDED,
-        result={**_bounded_result(result), "ok": True},
-        progress_current=F("progress_total"),
-        lease_owner="",
-        lease_token="",
-        leased_until=None,
-        heartbeat_at=now,
-        finished_at=now,
-    )
+    ).update(**updates)
     if not updated:
         raise JobExecutionError("Job lease was lost before completion.", code="lease_lost")
 
@@ -288,6 +327,9 @@ def _finish_failure(job, error):
                 "failures", "lease_owner", "lease_token", "leased_until", "heartbeat_at",
                 "status", "result", "finished_at", "updated_at",
             ]
+            if current.operation in TRANSIENT_PAYLOAD_KEYS:
+                current.payload = _retained_payload(current.operation, current.payload)
+                update_fields.append("payload")
         current.save(update_fields=update_fields)
 
 
@@ -427,7 +469,7 @@ def export_ndjson(job, report):
         raise JobExecutionError(exc.message, retryable=exc.retryable, code=exc.code) from exc
 
 
-@register_job("twitter_archive_import")
+@register_job("twitter_archive_import", transient_payload_keys=("archive_base64",))
 def twitter_archive_import(job, report):
     from .archive_import import run_twitter_archive_job
     from .services import MCPServiceError

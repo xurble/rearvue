@@ -75,7 +75,8 @@ def _upload_for_client(client, upload_id):
 
 
 def purge_expired_media_uploads():
-    MCPMediaUpload.objects.filter(expires_at__lte=timezone.now()).delete()
+    _total, per_model = MCPMediaUpload.objects.filter(expires_at__lte=timezone.now()).delete()
+    return per_model.get(MCPMediaUpload._meta.label, 0)
 
 
 def _upload_result(upload):
