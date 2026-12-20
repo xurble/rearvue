@@ -119,7 +119,7 @@ def decode_facebook_posts(source):
             records = json.loads(source.decode("utf-8-sig"))
         except UnicodeDecodeError as exc:
             raise MCPServiceError("validation_error", "Archive must be UTF-8.", path="archive") from exc
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             raise MCPServiceError("validation_error", "Archive JSON is invalid.", path="archive") from exc
     if not isinstance(records, list):
         raise MCPServiceError("validation_error", "A Facebook posts file must contain a list.", path="archive")
@@ -678,8 +678,10 @@ def receive_media_chunk(service, item_id, key, offset, size, data, options=None)
         if upload is not None and (upload.expires_at <= now or upload.size != size):
             upload.delete()
             upload = None
-        if not 0 < size <= settings.MCP_MAX_MEDIA_BYTES:
-            return _reject(item, upload, key, max(size, 0), "limit_exceeded", options)
+        if size <= 0:
+            return _reject(item, upload, key, 0, "invalid_media", options)
+        if size > settings.MCP_MAX_MEDIA_BYTES:
+            return _reject(item, upload, key, size, "limit_exceeded", options)
         if upload is None:
             if offset != 0:
                 return {"ok": True, "status": "staging", "received": 0}

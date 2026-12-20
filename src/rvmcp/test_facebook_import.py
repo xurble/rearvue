@@ -345,7 +345,7 @@ class FacebookMediaTests(FacebookTestMixin, TestCase):
         self.assertEqual(result["item_status"], "released")
         empty = self.item(1005)
         result = receive_media_chunk(self.service, empty.pk, attachment_key("posts/media/Photos/g.jpg"), 0, 0, b"")
-        self.assertEqual((result["status"], result["error"]), ("rejected", "limit_exceeded"))
+        self.assertEqual((result["status"], result["error"]), ("rejected", "invalid_media"))
 
     def test_unknown_attachments_and_other_services_are_refused(self):
         item = self.item(1003)
@@ -936,4 +936,98 @@ class FacebookCleanupIntegrationTests(FacebookTestMixin, TestCase):
         ArchiveMediaUpload.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
         counts = purge_expired_mcp_state()
         self.assertEqual(counts["archive_media_uploads"], 1)
+        self.assertFalse(ArchiveMediaUpload.objects.exists())
+
+
+
+class FacebookModerationTests(FacebookTestMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        import_facebook_posts(self.service, archive(), {"text_only": True})
+        self.pending, self.released = self.item(1003), self.item(1012)
+        self.owner_client = Client(HTTP_HOST="archive.example")
+        self.owner_client.force_login(self.owner)
+
+    def listed(self, status, same_day="0"):
+        response = self.owner_client.get("/rvadmin/moderate/", {"status": status, "same_day": same_day})
+        ids = {item.pk for item in response.context["page_obj"]}
+        for _day, day_items in response.context.get("day_groups") or []:
+            ids.update(item.pk for item in day_items)
+        return ids
+
+    def test_pending_posts_are_in_no_moderation_list_or_same_day_group(self):
+        RVItem.objects.filter(pk=self.released.pk).update(date_created=self.pending.date_created)
+        for status in ("unmoderated", "held", "moderated", "all"):
+            for same_day in ("0", "1"):
+                with self.subTest(status=status, same_day=same_day):
+                    self.assertNotIn(self.pending.pk, self.listed(status, same_day))
+        self.assertIn(self.released.pk, self.listed("all", "1"))
+
+    def test_a_moderation_save_ignores_pending_posts(self):
+        response = self.owner_client.post(
+            "/rvadmin/moderate/?status=all",
+            {f"decision_{self.pending.pk}": "public", f"decision_{self.released.pk}": "public"},
+        )
+        self.assertEqual(response.status_code, 302)
+        self.pending.refresh_from_db()
+        self.released.refresh_from_db()
+        self.assertFalse(self.pending.moderated)
+        self.assertTrue(self.released.moderated)
+
+    def test_a_post_moderated_while_pending_is_released_as_decided(self):
+        RVItem.objects.filter(service=self.service).delete()
+        import_facebook_posts(self.service, archive(), {})
+        item = self.item(1003)
+        RVItem.objects.filter(pk=item.pk).update(moderated=True, public=True)
+        result = receive_media_chunk(
+            self.service, item.pk, attachment_key("posts/media/Mobile/e.jpg"), 0, 5, b"junk!", {},
+        )
+        self.assertEqual(result["item_status"], "released")
+        item.refresh_from_db()
+        self.assertTrue(item.public)
+
+    def test_deeply_nested_json_is_a_clean_validation_error(self):
+        from django.urls import reverse
+
+        body = "[" * 100_000
+        response = self.owner_client.post(
+            reverse("facebook_import", args=(self.service.id,)), body, content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        with self.assertRaises(MCPServiceError) as raised:
+            import_facebook_posts(self.service, body.encode())
+        self.assertEqual(raised.exception.code, "validation_error")
+
+
+class FacebookJobPayloadTests(FacebookTestMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        self.client_record = MCPClient(name="agent", scopes=["domain:owner"])
+        self.client_record.rotate_token()
+        self.client_record.save()
+        self.client_record.domains.add(self.domain)
+        self.encoded = base64.b64encode(json.dumps(archive()).encode()).decode()
+
+    @override_settings(MCP_JOB_RETRY_BASE_SECONDS=0)
+    def test_the_archive_is_kept_for_a_retry_and_released_on_terminal_failure(self):
+        job = submit_facebook_archive(self.client_record, self.domain.id, self.service.id, self.encoded)
+        with patch("rvmcp.facebook_import.import_facebook_posts", side_effect=MCPServiceError(
+            "unavailable", "Try later.", retryable=True,
+        )):
+            while run_one_job("facebook-worker"):
+                job.refresh_from_db()
+                if job.status == MCPJob.Status.QUEUED:
+                    self.assertIn("archive_base64", job.payload)
+        job.refresh_from_db()
+        self.assertEqual(job.status, MCPJob.Status.FAILED)
+        self.assertNotIn("archive_base64", job.payload)
+
+    def test_the_worker_purges_expired_facebook_staging(self):
+        from django.core.management import call_command
+
+        import_facebook_posts(self.service, archive())
+        item = self.item(1003)
+        receive_media_chunk(self.service, item.pk, attachment_key("posts/media/Mobile/e.jpg"), 0, 100, b"x")
+        ArchiveMediaUpload.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
+        call_command("run_mcp_jobs", once=True, stdout=io.StringIO())
         self.assertFalse(ArchiveMediaUpload.objects.exists())

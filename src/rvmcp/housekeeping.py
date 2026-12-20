@@ -111,7 +111,7 @@ def purge_expired_mcp_state(now=None, *, finished_payloads=True):
         "idempotency_records": lambda: _deleted_count(MCPIdempotencyRecord.objects.filter(expires_at__lte=now)),
         "destructive_previews": lambda: _deleted_count(MCPDestructivePreview.objects.filter(expires_at__lte=now)),
         "media_uploads": purge_expired_media_uploads,
-        "archive_media_uploads": purge_archive_uploads,
+        "archive_media_uploads": lambda: purge_archive_uploads(now),
     }
     if finished_payloads:
         steps["job_payloads"] = release_finished_payloads

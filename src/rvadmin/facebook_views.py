@@ -87,7 +87,7 @@ def facebook_import(request, iid):
         return _error(MCPServiceError("limit_exceeded", "The batch is empty or too large."), status=413)
     try:
         payload = json.loads(request.body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         return _error(MCPServiceError("validation_error", "The batch must be JSON."))
     if not isinstance(payload, dict):
         return _error(MCPServiceError("validation_error", "The batch must be a JSON object."))
