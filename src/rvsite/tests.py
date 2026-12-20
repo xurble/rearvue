@@ -16,6 +16,7 @@ from django.test import RequestFactory, SimpleTestCase, TestCase, override_setti
 from rearvue.testing import FakeMediaResponse
 from rearvue.utils import (
     MediaTooLargeError,
+    _resolve_domain,
     admin_page,
     download_public_media,
     get_public_url,
@@ -390,6 +391,58 @@ class AccessDecoratorTests(TestCase):
         request.user = self.user
 
         self.assertEqual(decorated(request).status_code, 403)
+
+
+class ResolveDomainTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(username="resolver")
+        self.domain = RVDomain.objects.create(name="example.com", owner=self.user)
+        self.other = RVDomain.objects.create(
+            name="other.example", alt_domain="https://notexample.com", owner=self.user
+        )
+
+    def test_exact_name_matches(self):
+        self.assertEqual(_resolve_domain("example.com"), self.domain)
+
+    def test_name_match_ignores_case(self):
+        self.assertEqual(_resolve_domain("Example.COM"), self.domain)
+
+    def test_alt_domain_substring_does_not_match(self):
+        self.domain.delete()
+
+        self.assertIsNone(_resolve_domain("example.com"))
+        self.assertIsNone(_resolve_domain("notexample"))
+        self.assertIsNone(_resolve_domain("https"))
+
+    def test_empty_host_resolves_to_no_domain(self):
+        self.assertIsNone(_resolve_domain(""))
+        self.assertIsNone(_resolve_domain(None))
+
+    def test_alt_domain_with_scheme_matches_its_host(self):
+        self.assertEqual(_resolve_domain("notexample.com"), self.other)
+        self.assertEqual(_resolve_domain("NotExample.com"), self.other)
+
+    def test_bare_host_alt_domain_matches(self):
+        self.other.alt_domain = " Archive.Example/ "
+        self.other.save(update_fields=["alt_domain"])
+
+        self.assertEqual(_resolve_domain("archive.example"), self.other)
+        self.assertIsNone(_resolve_domain("notexample.com"))
+
+    def test_alt_domain_port_must_match(self):
+        self.other.alt_domain = "http://notexample.com:8000/"
+        self.other.save(update_fields=["alt_domain"])
+
+        self.assertEqual(_resolve_domain("notexample.com:8000"), self.other)
+        self.assertIsNone(_resolve_domain("notexample.com"))
+
+    def test_page_serves_alt_domain_host_and_rejects_a_substring(self):
+        decorated = page(lambda request: request.domain)
+        factory = RequestFactory()
+
+        self.assertEqual(decorated(factory.get("/", HTTP_HOST="notexample.com")), self.other)
+        self.assertEqual(decorated(factory.get("/", HTTP_HOST="otexample.com")).status_code, 404)
+        self.assertEqual(decorated(factory.get("/", HTTP_HOST="")).status_code, 404)
 
 
 class ItemMediaRenderingTests(TestCase):
