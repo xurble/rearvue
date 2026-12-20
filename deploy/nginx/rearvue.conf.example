@@ -60,6 +60,19 @@ server {
         add_header X-Accel-Buffering "no" always;
     }
 
+    # The RV domain admin form can include two branding images of up to 5 MiB
+    # each. Allow the combined multipart request only on the add/change routes.
+    location ~ ^/admin/rvsite/rvdomain/(add|[0-9]+/change)/$ {
+        client_max_body_size 12m;
+        proxy_pass http://rearvue_asgi;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
     # The same ASGI process serves the existing synchronous Django site.
     location / {
         proxy_pass http://rearvue_asgi;
