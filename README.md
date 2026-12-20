@@ -176,36 +176,7 @@ Open the domain's public homepage. Check the header, favicon, Sources and
 Links, and verify any configured hostname alias shows the same settings.
 Other domains can be configured independently.
 
-#### Restore the former xurble.org presentation
-
-The old personal presentation requires manual configuration after migration.
-Select the xurble.org domain and upload the original header artwork at
-`src/rvsite/static/images/header.jpg`. The RearVue favicon is the default
-(`src/rvsite/static/images/icon.png` is available if you wish to upload it).
-
-Check the automatically generated Twitter, Instagram and Flickr profiles and
-use the corresponding service's Source fields to adjust them if needed.
-Add these manual sources for any accounts lacking a matching generated entry:
-
-| Label | Public URL | Icon | rel=me |
-| --- | --- | --- | --- |
-| @xurble@mastodon.social | https://mastodon.social/@xurble | Mastodon | Yes |
-| xurble | https://github.com/xurble/ | GitHub | No |
-| blog.xurble.org | https://blog.xurble.org/ | Blogger | No |
-| @xurble | https://www.tiktok.com/@xurble | TikTok | No |
-| @xurble | https://www.facebook.com/xurble | Facebook | No |
-
-Add these related links with the positions shown to restore their prior order:
-
-| Label | Public URL | Position | rel=me |
-| --- | --- | ---: | --- |
-| Poplar Farm Software | https://poplar.farm | 10 | Yes |
-| FeedThing | https://feedthing.net | 20 | Yes |
-| Recast | https://recastthis.com | 30 | Yes |
-| RearVue | https://github.com/xurble/rearvue | 40 | Yes |
-
-Save the xurble.org domain and check its homepage.
-
+See [xurble.org](https://xurble.org/) for an example RearVue installation.
 
 ---
 
