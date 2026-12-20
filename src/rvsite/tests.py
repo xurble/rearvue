@@ -12,7 +12,7 @@ from django.core.management import call_command
 from django.template.loader import render_to_string
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 
-from rearvue.utils import admin_page, get_public_url, page, validate_public_http_url, write_media_content
+from rearvue.utils import admin_page, get_extension, get_public_url, page, validate_public_http_url, write_media_content
 from bs4 import BeautifulSoup
 
 from rvsite.models import RVDomain, RVItem, RVLink, RVMedia, RVService
@@ -91,6 +91,22 @@ class PublicUrlTests(SimpleTestCase):
         returned.close()
         response_close.assert_called_once()
         session.return_value.close.assert_called_once()
+
+
+class GetExtensionTests(SimpleTestCase):
+    def test_extension_comes_from_the_last_path_segment(self):
+        self.assertEqual(get_extension("https://example.com/media/photo.jpg"), "jpg")
+        self.assertEqual(get_extension("https://example.com/media/photo.jpg?name=orig#top"), "jpg")
+
+    def test_path_without_extension_gives_empty_string(self):
+        for url in (
+            "https://pbs.example.com/media/XYZ",
+            "https://pbs.example.com/media/XYZ?format=jpg",
+            "https://example.com",
+            "https://cdn.example.com/v1.2/media/XYZ",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(get_extension(url), "")
 
 
 class WriteMediaContentTests(SimpleTestCase):
