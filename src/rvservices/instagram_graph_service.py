@@ -250,29 +250,7 @@ def iter_user_media(access_token: str, user_id: str) -> Iterator[dict[str, Any]]
 
 
 def _download_binary(url: str) -> bytes:
-    response = utils.get_public_url(url, timeout=120, stream=True)
-    try:
-        response.raise_for_status()
-        declared = response.headers.get("Content-Length")
-        if declared:
-            try:
-                declared_size = int(declared)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("Invalid Instagram media content length") from exc
-            if declared_size < 0 or declared_size > settings.MCP_MAX_MEDIA_BYTES:
-                raise ValueError("Instagram media exceeds the configured limit")
-        chunks = []
-        size = 0
-        for chunk in response.iter_content(chunk_size=64 * 1024):
-            if not chunk:
-                continue
-            size += len(chunk)
-            if size > settings.MCP_MAX_MEDIA_BYTES:
-                raise ValueError("Instagram media exceeds the configured limit")
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        response.close()
+    return utils.download_public_media(url, timeout=120)
 
 
 def _media_items_from_raw(data: dict[str, Any]) -> list[dict[str, Any]]:

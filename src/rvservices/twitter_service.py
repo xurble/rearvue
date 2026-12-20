@@ -271,22 +271,20 @@ def _mirror_twitter_media(item, media_data):
 
     if media_type == "photo":
         source_url = media_data["media_url_https"]
-        response = utils.get_public_url(source_url, timeout=30)
-        response.raise_for_status()
+        content = utils.download_public_media(source_url)
 
         if "twitpic" in source_url:
-            page = response.content.decode("utf-8")
+            page = content.decode("utf-8")
             marker = '<meta name="twitter:image" value="'
             source_url = page.split(marker, 1)[1].split('"', 1)[0]
-            response = utils.get_public_url(source_url, timeout=30)
-            response.raise_for_status()
+            content = utils.download_public_media(source_url)
 
         extension = utils.get_extension(source_url) or "jpg"
         media.media_type = 1
         original_path = media.make_original_path(extension)
         media.primary_media = media.original_media
         media.save(update_fields=["media_type", "original_media", "primary_media"])
-        target_path = _write_media_content(original_path, response.content)
+        target_path = _write_media_content(original_path, content)
 
         with Image.open(target_path) as image:
             ratio = float(image.size[0]) / float(image.size[1])
@@ -312,22 +310,20 @@ def _mirror_twitter_media(item, media_data):
         if not variants:
             raise ValueError("Twitter video has no downloadable variant")
         best = max(variants, key=lambda variant: int(variant.get("bitrate", 0)))
-        response = utils.get_public_url(best["url"], timeout=30)
-        response.raise_for_status()
+        content = utils.download_public_media(best["url"])
         extension = best["content_type"].split("/", 1)[1]
         media.media_type = 2
         original_path = media.make_original_path(extension)
         media.primary_media = media.original_media
         media.save(update_fields=["media_type", "original_media", "primary_media"])
-        _write_media_content(original_path, response.content)
+        _write_media_content(original_path, content)
 
         thumbnail_url = media_data["media_url_https"]
-        thumbnail = utils.get_public_url(thumbnail_url, timeout=30)
-        thumbnail.raise_for_status()
+        thumbnail = utils.download_public_media(thumbnail_url)
         thumbnail_extension = utils.get_extension(thumbnail_url) or "jpg"
         thumbnail_path = media.make_thumbnail_path(thumbnail_extension)
         media.save(update_fields=["thumbnail"])
-        _write_media_content(thumbnail_path, thumbnail.content)
+        _write_media_content(thumbnail_path, thumbnail)
     else:
         raise ValueError("Unsupported Twitter media type")
 
