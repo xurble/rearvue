@@ -69,12 +69,11 @@ def automatic_source(service):
             return f"Instagram @{username}", f"https://www.instagram.com/{username}/", "instagram"
     if service.type == "flickr":
         user_id = config.get("user_id")
-        username_is_path = re.fullmatch(r"[A-Za-z0-9_-]{1,128}", username)
+        # Flickr's username is a display name and need not match its path alias.
+        username_is_simple = re.fullmatch(r"[A-Za-z0-9_-]{1,128}", username)
         if isinstance(user_id, str) and re.fullmatch(r"[0-9]+@N[0-9]+", user_id):
-            label = username if username_is_path else user_id
+            label = username if username_is_simple else user_id
             return f"Flickr {label}", f"https://www.flickr.com/photos/{user_id}/", "flickr"
-        if username_is_path:
-            return f"Flickr {username}", f"https://www.flickr.com/photos/{username}/", "flickr"
     return None
 
 

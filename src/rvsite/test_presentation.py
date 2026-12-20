@@ -59,6 +59,23 @@ class PublicPresentationTests(TestCase):
             "fa-twitter", "fa-instagram", "fa-flickr",
         })
 
+    def test_flickr_requires_a_valid_nsid_or_an_explicit_public_url(self):
+        self.service("No NSID", "flickr", config={"username": "not-a-path-alias"})
+        self.service("Invalid NSID", "flickr", config={"username": "display-name", "user_id": "invalid"})
+        self.service("Wrong type", "flickr", config={"username": "display-name", "user_id": 123})
+        self.service(
+            "Manual Flickr profile", "flickr", config={"username": "display-name"},
+            source_url="https://www.flickr.com/photos/known-public-alias/",
+            source_label="Photos", source_icon="flickr",
+        )
+        soup = self.page()
+        links = self.section(soup, "Sources")
+        self.assertEqual([link["href"] for link in links], [
+            "https://www.flickr.com/photos/known-public-alias/",
+        ])
+        self.assertEqual(links[0].get_text(strip=True), "Photos")
+        self.assertEqual(links[0].i["class"][-1], "fa-flickr")
+
     def test_only_explicit_or_derived_public_links_render(self):
         self.service(
             "Private RSS", "rss",

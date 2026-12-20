@@ -97,8 +97,8 @@ Edit **RV domains** in Django admin to manage its presentation:
 
 The Sources section is populated from this domain's services, including services
 that are inactive or used only for archive imports. Twitter and Instagram use their
-configured usernames. Flickr uses its configured NSID (user ID) when available,
-or a username that can be used as a profile path. RSS feed URLs and other internal
+configured usernames. Flickr uses its configured NSID (user ID) when valid.
+A Flickr display username alone cannot identify the public profile URL. RSS feed URLs and other internal
 configuration are never copied into the sidebar. If no profile can be derived,
 set the service's **Source URL** in **RV services** to an explicit public URL.
 A service's **Source label**, **Source icon**, **Source hidden**, and **Source rel=me**
@@ -109,7 +109,10 @@ Uploads use Django's configured media storage under `branding/` in `MEDIA_ROOT`.
 Serve this directory through `MEDIA_URL` along with the rest of the site's media,
 keep it persistent and include it in backups. Replacing or clearing an image changes
 the public reference; storage retains old uploads until an administrator removes
-unreferenced files.
+unreferenced files. The Django domain add/change form can upload both images in
+one request. The Nginx example sets a 12 MiB body limit for those routes. Configure
+any custom reverse proxy or upstream request limit for at least that aggregate
+size, including multipart overhead. See [the deployment guide](deploy/README.md).
 
 Existing domains gain these optional fields with empty/default values. There is no
 personal presentation seeded by the migration. To restore the former xurble.org
