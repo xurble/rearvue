@@ -383,7 +383,14 @@ def _discard_previous_artifact(job):
         pk=job.pk, status=MCPJob.Status.RUNNING, lease_token=job.lease_token, artifact_path=job.artifact_path,
     ).update(artifact_path="", artifact_sha256="", artifact_size=0, artifact_expires_at=None, updated_at=timezone.now())
     if not cleared:
-        raise MCPServiceError("lease_lost", "This export attempt no longer holds the job.", retryable=True)
+        still_held = MCPJob.objects.filter(
+            pk=job.pk, status=MCPJob.Status.RUNNING, lease_token=job.lease_token,
+        ).exists()
+        if not still_held:
+            raise MCPServiceError("lease_lost", "This export attempt no longer holds the job.", retryable=True)
+        # The scheduled cleanup removed the expired artifact and its reference meanwhile.
+        job.artifact_path = ""
+        return
     error = delete_controlled_artifact(job.artifact_path)
     if error:
         logger.warning("MCP export artifact cleanup failed", extra={"job_id": job.pk, "code": error})
@@ -424,13 +431,15 @@ def build_export_artifact(job, report):
         if temporary is not None:
             temporary.unlink(missing_ok=True)
         raise
+    relative = str(destination.relative_to(root))
     try:
         # Reporting checks the lease too: an attempt that fails here, or below, removes
         # the file it wrote rather than leaving an unreferenced copy of the domain.
         report(current=count, total=count)
         _record_artifact(job, root, destination, digest, count)
     except BaseException:
-        destination.unlink(missing_ok=True)
+        if not _artifact_recorded(job, relative):
+            destination.unlink(missing_ok=True)
         raise
     return {
         "record_count": count,
@@ -438,6 +447,16 @@ def build_export_artifact(job, report):
         "size": job.artifact_size,
         "resumable": True,
     }
+
+
+def _artifact_recorded(job, relative):
+    """Whether the job now refers to this file, as after an interrupt that arrived just
+    after it was recorded. If that cannot be checked, the file is kept: the orphan sweep
+    removes it later if nothing refers to it."""
+    try:
+        return MCPJob.objects.filter(pk=job.pk, artifact_path=relative).exists()
+    except Exception:
+        return True
 
 
 def _record_artifact(job, root, destination, digest, count):

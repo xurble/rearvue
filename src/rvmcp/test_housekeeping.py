@@ -529,3 +529,40 @@ class MCPHousekeepingRobustnessTests(TestCase):
             os.utime(hour_old, (stamp, stamp))
             self.assertEqual(purge_expired_mcp_state()["orphaned_export_files"], 0)
             self.assertTrue(hour_old.exists())
+
+
+    def test_a_retry_carries_on_when_the_cleanup_already_removed_its_expired_artifact(self):
+        from .exports import build_export_artifact
+
+        with private_storage() as (_data_root, generated_root):
+            earlier = self.run_export()
+            retry = MCPJob.objects.get(pk=earlier.pk)
+            MCPJob.objects.filter(pk=earlier.pk).update(
+                status=MCPJob.Status.RUNNING, lease_token="held", artifact_path="", artifact_expires_at=None,
+            )
+            (generated_root / retry.artifact_path).unlink()
+            retry.status = MCPJob.Status.RUNNING
+            retry.lease_token = "held"
+            result = build_export_artifact(retry, lambda **_progress: None)
+            earlier.refresh_from_db()
+            self.assertEqual(result["sha256"], earlier.artifact_sha256)
+            self.assertTrue((generated_root / earlier.artifact_path).exists())
+
+    def test_an_interrupt_after_recording_keeps_the_recorded_file(self):
+        from . import exports
+
+        real_record = exports._record_artifact
+
+        def record_then_interrupt(*args, **kwargs):
+            real_record(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with private_storage() as (_data_root, generated_root):
+            job = submit_export(self.client_record, self.domain.id)
+            MCPJob.objects.filter(pk=job.pk).update(status=MCPJob.Status.RUNNING, lease_token="held")
+            job.refresh_from_db()
+            with patch.object(exports, "_record_artifact", side_effect=record_then_interrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                exports.build_export_artifact(job, lambda **_progress: None)
+            job.refresh_from_db()
+            self.assertTrue((generated_root / job.artifact_path).exists())
