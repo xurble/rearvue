@@ -409,11 +409,11 @@ def hours_since(date):
 
 
 def get_extension(from_url):
-
-    path = from_url.split("?")[0]
-    if "." not in path:
+    """The extension of the last segment of the URL's path, or "" when it has none."""
+    name = urlparse(from_url).path.rsplit("/", 1)[-1]
+    if "." not in name:
         return ""
-    return path.rsplit(".", 1)[-1]
+    return name.rsplit(".", 1)[-1]
 
 
 def preview_link(link_url, item, is_context=False):

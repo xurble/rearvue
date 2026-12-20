@@ -19,6 +19,7 @@ from rearvue.utils import (
     _resolve_domain,
     admin_page,
     download_public_media,
+    get_extension,
     get_public_url,
     page,
     validate_public_http_url,
@@ -104,6 +105,20 @@ class PublicUrlTests(SimpleTestCase):
         session.return_value.close.assert_called_once()
 
 
+class GetExtensionTests(SimpleTestCase):
+    def test_extension_comes_from_the_last_path_segment(self):
+        self.assertEqual(get_extension("https://example.com/media/photo.jpg"), "jpg")
+        self.assertEqual(get_extension("https://example.com/media/photo.jpg?name=orig#top"), "jpg")
+
+    def test_path_without_extension_gives_empty_string(self):
+        for url in (
+            "https://pbs.example.com/media/XYZ",
+            "https://pbs.example.com/media/XYZ?format=jpg",
+            "https://example.com",
+            "https://cdn.example.com/v1.2/media/XYZ",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(get_extension(url), "")
 @override_settings(MIRROR_MAX_MEDIA_BYTES=8)
 class DownloadPublicMediaTests(SimpleTestCase):
     def download(self, response, **options):

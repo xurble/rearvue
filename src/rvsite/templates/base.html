@@ -11,8 +11,14 @@
 		<link href="{% static 'css/bootstrap.min.css' %}" rel="stylesheet"	type="text/css">
 		<link href="{% static 'css/rearvue.css' %}" rel="stylesheet" type="text/css">
 
-		<link rel="shortcut icon" href="{% static 'images/icon.png' %}">
-        <link rel="apple-touch-icon" href="{% static 'images/icon.png' %}">
+		{% static 'images/icon.png' as default_icon %}
+        {% if domain.favicon %}
+            <link rel="shortcut icon" href="{{ domain.favicon.url }}">
+            <link rel="apple-touch-icon" href="{{ domain.favicon.url }}">
+        {% else %}
+            <link rel="shortcut icon" href="{{ default_icon }}">
+            <link rel="apple-touch-icon" href="{{ default_icon }}">
+        {% endif %}
 
         <link rel="alternate" type="application/rss+xml" title="{{domain.display_name}}" href="/media/{{domain.name}}/rss.xml">
 
@@ -30,8 +36,11 @@
 	<body>
         <div class="container-fluid">
 
-            <header class="row">
-                <div class="col-xs-12">
+            <header class="row{% if domain.header_image %} has-header-image{% endif %}">
+                {% if domain.header_image %}
+                    <img class="header-image" src="{{ domain.header_image.url }}" alt="">
+                {% endif %}
+                <div class="col-xs-12 header-content">
                     <h1 class="link"><a href="/">{{domain.display_name}}</a></h1>
                     <p>{{ domain.blurb }}</p>
                 </div>
@@ -75,28 +84,30 @@
 
                     </p>.
 
-                    <h2>Sources</h2>
-                        <!-- todo: auto-generate this -->
-                        <ul class="sidebar link">
-                            <li><a href="https://mastodon.social/@xurble" rel="me" class="icon brands fa-mastodon"><span class="label">Mastodon</span> @xurble@mastodon.social</a></li>
-                            <li><a href="https://twitter.com/xurble" class="icon brands  fa-twitter"><span class="label">Twitter</span> @xurble</a></li>
-                            <li><a href="https://www.instagram.com/xurble/" class="icon brands  fa-instagram"><span class="label">Instagram</span> @xurble</a></li>
-                            <li><a href="https://www.flickr.com/photos/xurble/" class="icon brands  fa-flickr"><span class="label">Flickr</span> xurble</a></li>
-                            <li><a href="https://github.com/xurble/" class="icon brands fa-github"><span class="label">Github</span> xurble</a></li>
-                            <li><a href="https://blog.xurble.org/" class="icon brands fa-blogger"><span class="label">Blogger</span> blog.xurble.org</a></li>
-                            <li><a href="https://www.tiktok.com/@xurble" class="icon brands fa-tiktok"><span class="label">Tik Tok</span> @xurble</a></li>
-                            <li><a href="https://www.facebook.com/xurble" class="icon brands fa-facebook"><span class="label">Facebook</span> @xurble</a></li>
-                        </ul>
+                    {% with sources=domain.public_sources %}
+                        {% if sources %}
+                            <h2>Sources</h2>
+                            <ul class="sidebar link">
+                                {% for source in sources %}
+                                    <li><a href="{{ source.url }}"{% if source.rel_me %} rel="me"{% endif %}>
+                                        {% if source.icon_class %}<i class="{{ source.icon_class }}" aria-hidden="true"></i>{% endif %}
+                                        {{ source.label }}
+                                    </a></li>
+                                {% endfor %}
+                            </ul>
+                        {% endif %}
+                    {% endwith %}
 
-                    <h2>Links</h2>
-                        <!-- todo: auto-generate this -->
-                        <ul class="sidebar link">
-                            <li><a href="https://poplar.farm" rel="me">Poplar Farm Software</a></li>
-                            <li><a href="https://feedthing.net" rel="me">FeedThing</a></li>
-                            <li><a href="https://recastthis.com" rel="me">Recast</a></li>
-                            <li><a href="https://github.com/xurble/rearvue" rel="me">RearVue</a></li>
-                        </ul>
-
+                    {% with links=domain.public_related_links %}
+                        {% if links %}
+                            <h2>Links</h2>
+                            <ul class="sidebar link">
+                                {% for link in links %}
+                                    <li><a href="{{ link.url }}"{% if link.rel_me %} rel="me"{% endif %}>{{ link.label }}</a></li>
+                                {% endfor %}
+                            </ul>
+                        {% endif %}
+                    {% endwith %}
 
                     <h2>Archive</h2>
 

@@ -652,6 +652,43 @@ class ServiceFailureLoggingTests(TestCase):
         self.assertEqual(item.mirror_state, 0)
         self.assertFalse(item.rvmedia_set.exists())
 
+    @patch("rvservices.flickr_service._flickr_client", return_value=Mock())
+    def test_flickr_mirrors_extensionless_original_as_jpg(self, _client_factory):
+        original_url = "https://cdn.example.com/original"
+        primary_url = "https://cdn.example.com/large.jpg"
+        image = BytesIO()
+        Image.new("RGB", (4, 2)).save(image, format="JPEG")
+        content = image.getvalue()
+        responses = {
+            original_url: FakeMediaResponse(content),
+            primary_url: FakeMediaResponse(content),
+        }
+        service = self.create_service("flickr", config={"user_id": "provider-user"})
+        item = self.create_item(
+            service,
+            raw_data=json.dumps({"media": "photo", "url_o": original_url, "url_l": primary_url}),
+            mirror_state=0,
+        )
+
+        with (
+            patch(
+                "rvservices.flickr_service.utils.get_public_url",
+                side_effect=lambda url, **_options: responses[url],
+            ),
+            TemporaryDirectory() as data_store,
+            override_settings(DATA_STORE=data_store),
+        ):
+            with self.captureOnCommitCallbacks(execute=True):
+                result = mirror_flickr_item(item)
+            item.refresh_from_db()
+            media = item.rvmedia_set.get()
+            self.assertEqual(result, OperationResult(processed=1))
+            self.assertEqual(item.mirror_state, 1)
+            self.assertTrue(media.original_media.endswith("_o.jpg"))
+            self.assertEqual((Path(data_store) / media.original_media).read_bytes(), content)
+            self.assertTrue((Path(data_store) / media.primary_media).is_file())
+            self.assertTrue((Path(data_store) / media.thumbnail).is_file())
+
     def oversized_mirror(self, module, mirror, responses):
         """Run ``mirror`` with ``responses`` served by URL under a 16-byte limit."""
         with (
