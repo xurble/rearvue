@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ("rvsite", "0018_rvitem_mcp_media_completed_and_more"),
+        ("rvsite", "0019_rvdomain_favicon_rvdomain_header_image_and_more"),
     ]
 
     operations = [

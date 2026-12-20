@@ -1,4 +1,5 @@
 import datetime
+from unittest.mock import patch
 
 from bs4 import BeautifulSoup
 from django.contrib.auth import get_user_model
@@ -8,7 +9,7 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
-from rvsite.models import RVDomain, RVItem, RVService
+from rvsite.models import RVDomain, RVItem, RVLink, RVService
 
 
 # Render pages regardless of the local settings_server: accept the test host and
@@ -596,3 +597,43 @@ class ItemStatusTests(TestCase):
 
         self.assertIsNone(soup.select_one(".rvadmin"))
         self.assertIsNone(soup.select_one("form.item-status-form"))
+
+
+@override_settings(**PAGE_RENDER_SETTINGS)
+class ContextualizeItemTests(TestCase):
+    def setUp(self):
+        admin = get_user_model().objects.create_superuser(username="admin", password="pw")
+        domain = RVDomain.objects.create(name="example.com", owner=admin)
+        service = RVService.objects.create(name="Blog", type="rss", domain=domain)
+        self.item = RVItem.objects.create(
+            service=service,
+            domain=domain,
+            item_id="post",
+            date_created=datetime.date.today(),
+            datetime_created=timezone.now(),
+        )
+        self.old_link = RVLink.objects.create(item=self.item, url="https://old.example/", is_context=True)
+        self.client.force_login(admin)
+        self.url = reverse("contextualize_item", args=[self.item.id])
+
+    def context_urls(self):
+        return list(self.item.rvlink_set.filter(is_context=True).values_list("url", flat=True))
+
+    def test_empty_link_keeps_the_existing_context_link(self):
+        self.client.post(self.url, {"link": ""}, HTTP_HOST="example.com")
+        self.assertEqual(self.context_urls(), ["https://old.example/"])
+
+    def test_failed_link_keeps_the_existing_context_link(self):
+        with patch("rvadmin.views.make_link", return_value=(False, "not allowed")):
+            self.client.post(self.url, {"link": "http://127.0.0.1/"}, HTTP_HOST="example.com")
+        self.assertEqual(self.context_urls(), ["https://old.example/"])
+
+    def test_new_link_replaces_the_existing_context_link(self):
+        def save_link(link_url, item, is_context=False):
+            RVLink.objects.create(item=item, url=link_url, is_context=is_context)
+            return (True, "")
+
+        with patch("rvadmin.views.make_link", side_effect=save_link):
+            self.client.post(self.url, {"link": "https://new.example/"}, HTTP_HOST="example.com")
+        self.assertEqual(self.context_urls(), ["https://new.example/"])
+

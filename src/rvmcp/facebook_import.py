@@ -603,10 +603,19 @@ def prepare_media(content):
 
 
 def purge_archive_uploads(now=None):
-    """Drop expired staged bytes, and receipts of items that are no longer pending."""
+    """Drop expired staged bytes, and receipts of items that are no longer pending.
+
+    Returns the number of upload records removed.
+    """
     now = now or timezone.now()
-    ArchiveMediaUpload.objects.filter(status=ArchiveMediaUpload.Status.STAGING, expires_at__lte=now).delete()
-    ArchiveMediaUpload.objects.exclude(item__mirror_state=0).delete()
+    removed = 0
+    for stale in (
+        ArchiveMediaUpload.objects.filter(status=ArchiveMediaUpload.Status.STAGING, expires_at__lte=now),
+        ArchiveMediaUpload.objects.exclude(item__mirror_state=0),
+    ):
+        _total, per_model = stale.delete()
+        removed += per_model.get(ArchiveMediaUpload._meta.label, 0)
+    return removed
 
 
 def _make_staging_room(service, now):
@@ -755,8 +764,11 @@ def run_facebook_archive_job(job, report):
     ).first()
     if service is None:
         raise MCPServiceError("not_found", "Facebook service no longer exists.")
+    if "archive_base64" not in job.payload:
+        # The archive is removed when the job finishes; it cannot run again.
+        raise MCPServiceError("archive_unavailable", "The archive is no longer stored; submit it again.")
     try:
-        archive = base64.b64decode(job.payload.get("archive_base64", ""), validate=True)
+        archive = base64.b64decode(job.payload["archive_base64"], validate=True)
     except (ValueError, binascii.Error) as exc:
         raise MCPServiceError("validation_error", "Stored archive is invalid.") from exc
     result = import_facebook_posts(service, archive, job.payload.get("options"), report=report)

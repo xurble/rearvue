@@ -588,6 +588,23 @@ def _delete_controlled_path(stored_path):
         return "cleanup_failed"
 
 
+def delete_controlled_artifact(artifact_path):
+    """Delete a job artifact, stored relative to ``MCP_GENERATED_ROOT``.
+
+    Returns ``None`` when the file is gone, or a sanitized failure code.
+    """
+    if not artifact_path:
+        return None
+    try:
+        root, data_root = _generated_root()
+        stored_path = (root / artifact_path).relative_to(data_root)
+    except MCPServiceError:
+        return "cleanup_failed"
+    except ValueError:
+        return "outside_controlled_storage"
+    return _delete_controlled_path(str(stored_path))
+
+
 def create_media(client, payload):
     require_scope(client, "domain:owner")
     if not isinstance(payload, dict) or "item_id" not in payload:

@@ -259,16 +259,18 @@ def contextualize_item(request, iid):
 
     dbitem = get_object_or_404(RVItem, id=iid, domain=request.domain)
 
-    dbitem.rvlink_set.filter(is_context=True).delete()
-
     link_url = request.POST.get("link", "").strip()
     if not link_url:
         messages.warning(request, "Link is required")
         return _safe_admin_redirect(request)
 
+    # Replace the existing context links only once the new one is saved.
+    old_link_ids = list(dbitem.rvlink_set.filter(is_context=True).values_list("id", flat=True))
+
     (ok, msg) = make_link(link_url, dbitem, is_context=True)
 
     if ok:
+        dbitem.rvlink_set.filter(id__in=old_link_ids).delete()
         messages.info(request, "OK")
     else:
         messages.warning(request, msg)

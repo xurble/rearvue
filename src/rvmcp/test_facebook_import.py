@@ -549,6 +549,8 @@ class FacebookMCPTests(FacebookTestMixin, TestCase):
         self.assertEqual(job.result["created_count"], 5)
         self.assertEqual(job.result["pending_item_count"], 4)
         self.assertNotIn("pending_items", job.result)
+        self.assertNotIn("archive_base64", job.payload)
+        self.assertTrue(job.payload["options"]["text_only"])
         raw = json.loads(self.item(1003).raw_data)
         self.assertEqual(raw["attachments"], [{"key": attachment_key("posts/media/Mobile/e.jpg"), "path": "posts/media/Mobile/e.jpg"}])
 
@@ -907,3 +909,31 @@ class FacebookReviewRoundThreeTests(FacebookTestMixin, TestCase):
         self.assertEqual(result["item_status"], "released")
         item.refresh_from_db()
         self.assertEqual((item.public, item.caption, item.mirror_state), (True, "My own words", 2))
+
+
+class FacebookCleanupIntegrationTests(FacebookTestMixin, TestCase):
+    def test_a_job_whose_archive_was_released_fails_clearly(self):
+        client = MCPClient(name="agent", scopes=["domain:owner"])
+        client.rotate_token()
+        client.save()
+        client.domains.add(self.domain)
+        encoded = base64.b64encode(json.dumps(archive()).encode()).decode()
+        job = submit_facebook_archive(client, self.domain.id, self.service.id, encoded)
+        MCPJob.objects.filter(pk=job.pk).update(payload={"service_id": self.service.id, "options": {}})
+        job.refresh_from_db()
+        from .facebook_import import run_facebook_archive_job
+
+        with self.assertRaises(MCPServiceError) as raised:
+            run_facebook_archive_job(job, lambda **_progress: None)
+        self.assertEqual(raised.exception.code, "archive_unavailable")
+
+    def test_the_scheduled_cleanup_purges_expired_facebook_staging(self):
+        from .housekeeping import purge_expired_mcp_state
+
+        import_facebook_posts(self.service, archive())
+        item = self.item(1003)
+        receive_media_chunk(self.service, item.pk, attachment_key("posts/media/Mobile/e.jpg"), 0, 100, b"x")
+        ArchiveMediaUpload.objects.update(expires_at=timezone.now() - timedelta(seconds=1))
+        counts = purge_expired_mcp_state()
+        self.assertEqual(counts["archive_media_uploads"], 1)
+        self.assertFalse(ArchiveMediaUpload.objects.exists())

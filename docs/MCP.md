@@ -184,7 +184,7 @@ Updates are patches: omitted writable fields remain unchanged. `expected_revisio
 
 `rearvue_v1_bulk_upsert_items` requires `items` and `idempotency_key` and accepts at most `MCP_MAX_BULK_ITEMS` records. Records run independently; the result contains the original zero-based index and success or structured failure for every submission.
 
-Complete results are retained for 24 hours by default. Repeating the same operation, key, and input returns the stored result. Reusing the key with different input returns `idempotency_conflict`. A mixed result has `ok: true` for the processed batch plus counts and per-record outcomes.
+Complete results are retained for `MCP_IDEMPOTENCY_TTL_SECONDS` (24 hours by default) and then removed by the scheduled cleanup (see [Retention and cleanup](#retention-and-cleanup)). Repeating the same operation, key, and input returns the stored result. Reusing the key with different input returns `idempotency_conflict`. A mixed result has `ok: true` for the processed batch plus counts and per-record outcomes.
 
 ## Search and pagination
 
@@ -250,9 +250,9 @@ The archive reads MCP originals and posters from private generated storage throu
 
 ## Exports
 
-`rearvue_v1_export_json` returns deterministic records ordered by record family and stable integer ID. Filters support `domain_ids`, `kinds`, and a timezone-aware `updated_after`. The first page materializes the normalized records under database locks; its opaque cursor binds that immutable server-side snapshot to the client and filters. Later source updates therefore cannot add, omit, or change records between pages. Snapshot creation reads and locks at most `MCP_MAX_EXPORT_SNAPSHOT_RECORDS` source rows, including parent rows needed to prevent dependent inserts; larger selections return `limit_exceeded` and must use the asynchronous NDJSON export. Snapshots expire after `MCP_EXPORT_SNAPSHOT_TTL_SECONDS` (24 hours by default), and completed or expired snapshots are removed. Families are domains, services, items, media manifests, and links. Media manifests contain authenticated download references, never stored paths. Service configuration, credentials, state, bearer tokens, Django users, settings, and signing material are excluded.
+`rearvue_v1_export_json` returns deterministic records ordered by record family and stable integer ID. Filters support `domain_ids`, `kinds`, and a timezone-aware `updated_after`. The first page materializes the normalized records under database locks; its opaque cursor binds that immutable server-side snapshot to the client and filters. Later source updates therefore cannot add, omit, or change records between pages. Snapshot creation reads and locks at most `MCP_MAX_EXPORT_SNAPSHOT_RECORDS` source rows, including parent rows needed to prevent dependent inserts; larger selections return `limit_exceeded` and must use the asynchronous NDJSON export. Snapshots expire after `MCP_EXPORT_SNAPSHOT_TTL_SECONDS` (24 hours by default). A snapshot is removed when its last page is read, and an expired one by the scheduled cleanup or the next export that creates a snapshot. Families are domains, services, items, media manifests, and links. Media manifests contain authenticated download references, never stored paths. Service configuration, credentials, state, bearer tokens, Django users, settings, and signing material are excluded.
 
-`rearvue_v1_submit_export` creates a durable single-domain NDJSON job. The worker writes atomically under `MCP_GENERATED_ROOT/exports`, computes a SHA-256 checksum and byte size, records resumability metadata and expiry, and exposes `/mcp-download/jobs/<id>/` only to the client that submitted the job. ZIP packaging is not supported.
+`rearvue_v1_submit_export` creates a durable single-domain NDJSON job. The worker writes atomically under `MCP_GENERATED_ROOT/exports`, computes a SHA-256 checksum and byte size, records resumability metadata and expiry, and exposes `/mcp-download/jobs/<id>/` only to the client that submitted the job. The artifact expires after `MCP_ARTIFACT_TTL_SECONDS` (24 hours by default); the scheduled cleanup then deletes the file and the job reports `artifact: null`. A retried attempt deletes the file an earlier attempt wrote before writing its own, and an attempt that has lost its lease to another worker deletes its own file instead of recording it. ZIP packaging is not supported.
 
 Example incremental export:
 
@@ -273,6 +273,8 @@ The registry does not accept module names, callables, management commands, SQL, 
 ## Twitter archive import
 
 `rearvue_v1_submit_twitter_archive` accepts a bounded base64-encoded Twitter `tweets.js` file for a Twitter service in a granted domain. The effective raw archive limit is the smaller of `MCP_MAX_ARCHIVE_BYTES` and the capacity that fits, after base64 expansion and reserved JSON-RPC envelope space, within the effective MCP request body limit; discovery reports that effective limit as `maximum_archive_bytes`. The same `import_twitter_archive` application service is called by the MCP job and the existing admin upload. It validates the JavaScript wrapper, UTF-8, JSON shape, record count, tweet identity, entity containers, and timestamp; uses `(service, tweet id)` idempotency; HTML-escapes generated captions; stores canonical bounded JSON; reports per-record failures without content; and never attempts social login or archive download.
+
+The job keeps the submitted archive only while it may still run, including queued retries and recovery of an expired lease. When the job succeeds or fails terminally, the archive is removed from the stored payload; the job's status, progress, failures, and result are kept. To import the archive again, submit it again.
 
 Example submission:
 
@@ -300,7 +302,7 @@ Service creation accepts only `domain_id`, `name`, supported `type`, `live`, and
 
 Deletion is limited to explicit item, media, or link IDs in one granted domain, with at most `MCP_MAX_DESTRUCTIVE_RECORDS` top-level records. `rearvue_v1_preview_delete` returns exact IDs/revisions, related item/media/link counts, poster impact, controlled-file count, a cryptographically random confirmation token, and an expiry. Only the SHA-256 token digest is stored.
 
-`rearvue_v1_confirm_delete` requires the same client, domain grant, unused token, and unexpired preview. It locks the preview, selected rows, parent items, dependent media/links, and affected poster domains before recomputing the complete impact and deleting. The parent locks also prevent new dependents from entering the confirmed impact. Preview and confirmation reject an item deletion if any affected poster domain is outside the client's current grants. Any revision, relation, count, or poster change returns `impact_changed` and requires a new preview. A successful token is single-use. Database deletion is irreversible. Deleting a poster item clears the domain's poster reference instead of cascading to the domain.
+`rearvue_v1_confirm_delete` requires the same client, domain grant, unused token, and unexpired preview. It locks the preview, selected rows, parent items, dependent media/links, and affected poster domains before recomputing the complete impact and deleting. The parent locks also prevent new dependents from entering the confirmed impact. Preview and confirmation reject an item deletion if any affected poster domain is outside the client's current grants. Any revision, relation, count, or poster change returns `impact_changed` and requires a new preview. A successful token is single-use. Previews, used or not, are removed by the scheduled cleanup once they expire; confirming a removed preview returns `not_found`. Database deletion is irreversible. Deleting a poster item clears the domain's poster reference instead of cascading to the domain.
 
 Controlled generated files are deleted only after the database transaction commits. Cleanup never follows symlinks or removes files outside `MCP_GENERATED_ROOT`. Missing files are already clean; unsafe or failed cleanup is retained in the durable mutation audit as a sanitized failure code. Operators recover database content from their normal database backups and generated files from storage backups; RearVue provides no soft-delete or automatic recovery window.
 
@@ -326,6 +328,30 @@ For supervised or batch execution, `--max-jobs N` exits after processing up to `
 Jobs store their operation name, domain/client ownership, bounded JSON payload and result, progress, warnings/failures, attempts, lease, heartbeat, terminal timestamps, and controlled artifact metadata. Claims use a guarded database update, so a queued job can be won only once. Before side effects, and again on every heartbeat, workers verify that the client remains enabled and unexpired, still has `domain:owner`, and still holds the domain grant; revoked jobs fail terminally with `authorization_revoked`. A dedicated lease-renewal thread heartbeats independently while a handler is blocked in provider or filesystem work. A later worker recovers genuinely expired leases, retries with bounded exponential backoff, and records a terminal `lease_expired` result after the attempt limit.
 
 The worker dispatches only names present in the in-process operation registry; stored payloads can never select a Python callable, management command, shell command, SQL statement, or filesystem path. Registered operations cover domain metadata refresh, bounded media mirroring, bounded link enrichment, NDJSON export, and Twitter and Facebook archive import.
+
+### Retention and cleanup
+
+The worker runs a cleanup when it starts and then about once a minute. A cleanup step that fails is logged and retried on the next run; it never stops the worker or the other steps. Deployments that do not keep a worker running can run the same cleanup from cron:
+
+```shell
+cd src
+python manage.py purge_mcp_state
+```
+
+The cleanup is safe to run repeatedly and alongside workers. Each run removes:
+
+| State | Removed |
+| --- | --- |
+| Export artifact files under `MCP_GENERATED_ROOT/exports` | After `artifact_expires_at`. The job keeps its result but no longer reports an artifact. A file whose deletion fails is retried on the next run. |
+| Unreferenced export files (`job-*.ndjson` and `.export-*` temporary files) | Once older than `MCP_ARTIFACT_TTL_SECONDS`, and at least six hours, and never while their job is queued or running: files left by a worker stopped mid-write or by earlier releases. |
+| Export snapshots | After `MCP_EXPORT_SNAPSHOT_TTL_SECONDS`, if not already removed when their last page was read. |
+| Idempotency records and their stored responses | After `MCP_IDEMPOTENCY_TTL_SECONDS`. |
+| Deletion previews | After `MCP_DESTRUCTIVE_PREVIEW_TTL_SECONDS`, whether used or not. |
+| Media upload sessions, finished or not | After `MCP_MEDIA_UPLOAD_TTL_SECONDS`. |
+| Twitter and Facebook archive content in finished job payloads | When the job finishes. The worker's cleanup (until it has succeeded once) and `purge_mcp_state` also catch jobs finished before this behavior existed. |
+| Facebook admin-upload staging (`ArchiveMediaUpload`) | Staged chunks after `MCP_MEDIA_UPLOAD_TTL_SECONDS`; any upload records of posts no longer waiting for media. |
+
+File cleanup uses the same controlled-path checks as deletion: it never follows symlinks or removes anything outside `MCP_GENERATED_ROOT`. An artifact reference that fails those checks is dropped without touching the file and logged. Job rows and audit records are not removed.
 
 ## Auditing
 

@@ -3,12 +3,17 @@ from urllib.parse import urlparse
 
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.validators import FileExtensionValidator
 from django.db import models
 from django.urls import reverse
 from django.utils.safestring import mark_safe
 from django.utils.text import slugify
 
 from .captions import sanitize_caption_html
+from .presentation import (
+    ICON_CHOICES, automatic_source, branding_upload_path, make_public_link,
+    validate_public_link,
+)
 
 
 class RevisionedModel(models.Model):
@@ -48,6 +53,32 @@ class RVDomain(RevisionedModel):
 
     last_updated = models.DateTimeField(null=True, blank=True)
 
+    header_image = models.ImageField(
+        upload_to=branding_upload_path, blank=True,
+        validators=[FileExtensionValidator(["jpg", "jpeg", "png"])],
+        help_text="Optional public header image (JPEG or PNG).",
+    )
+    favicon = models.ImageField(
+        upload_to=branding_upload_path, blank=True,
+        validators=[FileExtensionValidator(["jpg", "jpeg", "png"])],
+        help_text="Optional public favicon and Apple touch icon (JPEG or PNG).",
+    )
+
+    @property
+    def public_sources(self):
+        sources = [
+            service.public_source for service in self.rvservice_set.order_by("name", "pk")
+        ]
+        sources.extend(link.public_link for link in self.manual_sources.all())
+        return [source for source in sources if source is not None]
+
+    @property
+    def public_related_links(self):
+        return [
+            public_link for link in self.related_links.all()
+            if (public_link := link.public_link) is not None
+        ]
+
     def __str__(self):
         return "%s - %s" % (self.name, self.display_name)
 
@@ -79,9 +110,59 @@ class RVService(RevisionedModel):
     credentials = models.JSONField(blank=True, default=dict)
     state = models.JSONField(blank=True, default=dict)
 
+    source_label = models.CharField(max_length=256, blank=True, help_text="Override the public source label.")
+    source_url = models.URLField(max_length=2048, blank=True, validators=[validate_public_link],
+                                 help_text="Public profile or website URL. Use this for sources without a known profile.")
+    source_icon = models.CharField(max_length=16, blank=True, choices=ICON_CHOICES,
+                                  help_text="Leave blank for the automatic provider icon.")
+    source_hidden = models.BooleanField(default=False, help_text="Hide this service in the public Sources list.")
+    source_rel_me = models.BooleanField(default=False, verbose_name="source rel=me")
+
+    @property
+    def public_source(self):
+        if self.source_hidden:
+            return None
+        label, url, icon = automatic_source(self) or (self.name, "", "link")
+        return make_public_link(
+            self.source_label or label, self.source_url or url,
+            self.source_icon or icon, self.source_rel_me,
+        )
+
     def __str__(self):
 
-        return "%s (%s) %s" % (self.name, self.type, self.config.get("username", ""))
+        username = self.config.get("username", "") if isinstance(self.config, dict) else ""
+        return "%s (%s) %s" % (self.name, self.type, username)
+
+
+class PresentationLink(models.Model):
+    label = models.CharField(max_length=256)
+    url = models.URLField(max_length=2048, validators=[validate_public_link])
+    position = models.PositiveIntegerField(default=0, help_text="Lower numbers appear first.")
+    rel_me = models.BooleanField(default=False, verbose_name="rel=me")
+
+    class Meta:
+        abstract = True
+        ordering = ("position", "pk")
+
+    def __str__(self):
+        return self.label
+
+
+class RVManualSource(PresentationLink):
+    domain = models.ForeignKey(RVDomain, on_delete=models.CASCADE, related_name="manual_sources")
+    icon = models.CharField(max_length=16, choices=ICON_CHOICES, default="link")
+
+    @property
+    def public_link(self):
+        return make_public_link(self.label, self.url, self.icon, self.rel_me)
+
+
+class RVRelatedLink(PresentationLink):
+    domain = models.ForeignKey(RVDomain, on_delete=models.CASCADE, related_name="related_links")
+
+    @property
+    def public_link(self):
+        return make_public_link(self.label, self.url, rel_me=self.rel_me)
 
 
 # Not yet moderated, from a service whose owner wants posts held until reviewed.

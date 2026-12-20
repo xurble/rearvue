@@ -8,7 +8,7 @@ class Migration(migrations.Migration):
 
     dependencies = [
         ("rvmcp", "0004_mcpmediaupload_mcpmediachunk"),
-        ("rvsite", "0019_facebook_archive"),
+        ("rvsite", "0020_facebook_archive"),
     ]
 
     operations = [

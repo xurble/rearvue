@@ -81,6 +81,103 @@ RearVue picks the site from the HTTP `Host` header (`rearvue.utils.page` / `admi
 
 Wrong or missing **name** / **alt_domain** leads to 404 in `/rvadmin/` or OAuth redirect mismatches.
 
+### Set up the public presentation
+
+Each domain has its own branding, Sources and Links sidebar entries. Configure
+them through Django admin (`/admin/`) using a superuser account.
+
+#### 1. Prepare the installation
+
+With the deployment's normal Django settings and Python environment active,
+run these commands from the repository root:
+
+```bash
+cd src
+python manage.py migrate
+python manage.py collectstatic --noinput
+```
+
+Uploads use Django's configured media storage under `branding/` in `MEDIA_ROOT`.
+Serve that directory through `MEDIA_URL`, keep it persistent and include it in
+backups. The domain admin form can upload both images in a single request.
+The example Nginx configuration allows 12 MiB for that form. Configure any
+custom reverse proxy or upstream request limit for at least that aggregate
+size, including multipart overhead. See the [deployment guide](deploy/README.md).
+
+The migration adds optional presentation settings to existing domains. Until
+you configure them, each domain has generic branding and any sources that can
+be derived from its existing services.
+
+#### 2. Configure the domain and branding
+
+1. Open **RVsite → RV domains** in Django admin and select the domain
+   you want to configure (or add one following the domain setup above).
+2. Set **Display name**, **Blurb** and, optionally, **Poster image** for the
+   title, introductory text and About sidebar picture.
+3. Upload a **Header image** and/or **Favicon**. Images must be JPEG or PNG,
+   at most 5 MiB each and at most 4096 pixels per side. A wide landscape image
+   works best for the header; use a square image for the favicon, which also
+   supplies the Apple touch icon.
+4. Click **Save**. Clear either image to restore its default (a plain header
+   or the generic RearVue icon). Replacing or clearing an image changes the
+   public reference; storage retains old uploads until an administrator
+   removes unreferenced files.
+
+#### 3. Configure Sources
+
+The Sources sidebar automatically includes public profiles for services
+belonging to this domain, including inactive and archive-only services.
+Twitter and Instagram use their configured usernames, while Flickr uses its
+configured NSID (user ID) when valid. RSS feed URLs and other internal
+configuration stay private.
+
+To change a service's entry, open **RVsite → RV services**, select the
+service for your domain and edit these fields:
+
+| Field | How to use it |
+| --- | --- |
+| Source label | Override the generated display label, for example `@alice`. |
+| Source URL | Enter an explicit public profile or website URL. This supplies a source for services without a known profile, including RSS feeds and Flickr services without a valid NSID. |
+| Source icon | Select a platform icon, Website or No icon. Leave blank to use the automatic icon. |
+| Source hidden | Tick to suppress the service's entry. |
+| Source rel=me | Tick for a link to your own identity profile, such as for Mastodon link verification. |
+
+Save the service. A blank Source label, URL or icon uses the available
+automatic value. Use the service's existing feed URL or credentials fields
+for ingestion configuration.
+
+To add an account or website independent of any service, return to
+**RV domains**, select your domain and scroll to **RV manual sources**.
+Choose **Add another RV manual source**, then enter a label, public HTTP(S)
+URL, icon, position and optional rel=me. For example:
+
+| Label | URL | Icon | Position | rel=me |
+| --- | --- | --- | ---: | --- |
+| @alice@example.social | https://example.social/@alice | Mastodon | 10 | Yes |
+| My blog | https://blog.example.com/ | Website | 20 | No |
+
+Click **Save** on the domain form. Automatically generated entries appear
+first in service-name order, followed by manual entries ordered by position
+(lower values first, ties by creation order). An empty Sources section is omitted.
+
+#### 4. Configure Links
+
+On the same domain form, scroll to **RV related links** and choose
+**Add another RV related link**. Enter a label, public HTTP(S) URL,
+position and optional rel=me for each related site.
+
+For example, add `Personal website` with URL `https://example.com/`
+and position `10`. Save the domain. Lower positions appear first, with
+ties in creation order. An empty Links section is omitted.
+
+#### 5. Check the result
+
+Open the domain's public homepage. Check the header, favicon, Sources and
+Links, and verify any configured hostname alias shows the same settings.
+Other domains can be configured independently.
+
+See [xurble.org](https://xurble.org/) for an example RearVue installation.
+
 ---
 
 ## Admin UIs

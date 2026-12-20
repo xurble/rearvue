@@ -44,6 +44,14 @@ limit enforced by the proxies in front of MCP. The application uses that
 value and its own request cap to calculate the available inline and chunk
 sizes. The included Nginx configuration uses 3 MiB.
 
+The Django RV domain admin add/change forms can each receive a header image and
+favicon of up to 5 MiB per file in the same request. The Nginx example permits a
+12 MiB request body only for `/admin/rvsite/rvdomain/add/` and
+`/admin/rvsite/rvdomain/<id>/change/`, allowing space for multipart form overhead.
+If using a custom reverse proxy, ensure every proxy on those paths permits at
+least 12 MiB. The MCP path retains its separate 3 MiB limit, and other Django
+paths retain the proxy's normal limit.
+
 Before running any Django command, copy `src/rearvue/settings_server.py.example`
 to the ignored `src/rearvue/settings_server.py`. Install a filled,
 service-account-readable copy of `deploy/rearvue.env.example` at

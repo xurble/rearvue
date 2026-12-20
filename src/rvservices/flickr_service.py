@@ -207,7 +207,7 @@ def _mirror_flickr_item(client, item):
     if data["media"] == "photo":
         original_url = data["url_o"]
         original = utils.download_public_media(original_url)
-        original_extension = utils.get_extension(original_url)
+        original_extension = utils.get_extension(original_url) or "jpg"
         media.media_type = 1
     else:
         sizes = client.photos.getSizes(photo_id=item.item_id)["sizes"]["size"]
