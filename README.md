@@ -81,6 +81,52 @@ RearVue picks the site from the HTTP `Host` header (`rearvue.utils.page` / `admi
 
 Wrong or missing **name** / **alt_domain** leads to 404 in `/rvadmin/` or OAuth redirect mismatches.
 
+### Public presentation
+
+On deployment, run the Django migrations and collect static files as usual.
+The shared public layout uses the domain selected by its primary host or alias.
+Edit **RV domains** in Django admin to manage its presentation:
+
+- **Header image** and **favicon** are optional public JPEG/PNG uploads. Each
+  must be at most 5 MiB and 4096 pixels per side. The favicon also supplies the
+  Apple touch icon. Unset images give a plain header and the RearVue icon.
+- **RV manual sources** adds public links for services or websites without a
+  known profile URL. Choose a label, URL, icon, position and optional `rel=me`.
+- **RV related links** manages the Links section. Choose a label, URL, position
+  and optional `rel=me`. Lower positions appear first; ties use creation order.
+
+The Sources section is populated from this domain's services, including services
+that are inactive or used only for archive imports. Twitter and Instagram use their
+configured usernames. Flickr uses its configured NSID (user ID) when available,
+or a username that can be used as a profile path. RSS feed URLs and other internal
+configuration are never copied into the sidebar. If no profile can be derived,
+set the service's **Source URL** in **RV services** to an explicit public URL.
+A service's **Source label**, **Source icon**, **Source hidden**, and **Source rel=me**
+fields customize its entry. Automatic entries are sorted by service name, followed
+by ordered manual sources. Empty Sources and Links sections are omitted.
+
+Uploads use Django's configured media storage under `branding/` in `MEDIA_ROOT`.
+Serve this directory through `MEDIA_URL` along with the rest of the site's media,
+keep it persistent and include it in backups. Replacing or clearing an image changes
+the public reference; storage retains old uploads until an administrator removes
+unreferenced files.
+
+Existing domains gain these optional fields with empty/default values. There is no
+personal presentation seeded by the migration. To restore the former xurble.org
+presentation, edit that domain in Django admin and upload its existing header
+artwork (`src/rvsite/static/images/header.jpg`) and optional icon. Check its
+service-derived Twitter, Instagram and Flickr entries, add manual links as needed
+for Mastodon (`https://mastodon.social/@xurble`), GitHub
+(`https://github.com/xurble/`), the blog (`https://blog.xurble.org/`),
+TikTok (`https://www.tiktok.com/@xurble`) and Facebook
+(`https://www.facebook.com/xurble`). Add the Poplar Farm Software
+(`https://poplar.farm`), FeedThing (`https://feedthing.net`),
+Recast (`https://recastthis.com`) and RearVue
+(`https://github.com/xurble/rearvue`) related-site links. The former
+Mastodon and related-site links used `rel=me`. All of this configuration
+belongs to that domain only.
+
+
 ---
 
 ## Admin UIs
