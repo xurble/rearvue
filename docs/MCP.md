@@ -2,7 +2,7 @@
 
 RearVue exposes an optional authenticated Model Context Protocol server for normalized archive data. It uses stateless Streamable HTTP at `/mcp`, is disabled by default, and requires Django's ASGI entry point.
 
-Contract v1.1 keeps the `rearvue_v1_*` tool names while advancing the additive contract. It supports domain-scoped item, link, media, and service management; incremental and asynchronous export; durable named jobs; shared Twitter archive import; authenticated downloads; and preview-confirmed bounded deletion. It never exposes provider credentials, Django authentication data, signing secrets, arbitrary commands, or arbitrary filesystem paths.
+Contract v1.1 keeps the `rearvue_v1_*` tool names while advancing the additive contract. It supports domain-scoped item, link, media, and service management; incremental and asynchronous export; durable named jobs; shared Twitter and Facebook archive import; authenticated downloads; and preview-confirmed bounded deletion. It never exposes provider credentials, Django authentication data, signing secrets, arbitrary commands, or arbitrary filesystem paths.
 
 ## Setup and deployment
 
@@ -282,6 +282,18 @@ Example submission:
 {"domain_id": 3, "service_id": 7, "archive_base64": "d2luZG93LllURC50d2VldHMuLi4="}
 ```
 
+## Facebook archive import
+
+`rearvue_v1_submit_facebook_archive` accepts one bounded, base64-encoded `your_posts__check_ins__photos_and_videos_N.json` file from a JSON-format Facebook download, for a Facebook service in a granted domain, with optional `options`: `text_only`, `reposts_without_commentary`, `reposts_with_commentary` and `cross_posts` (all false by default). The same byte limit as the Twitter importer applies. The job runs the importer the admin folder upload uses, so selection, captions and identity match; posts already imported are left unchanged. Posts sharing a timestamp must be in the same submission: a post's id depends on the others sharing its timestamp, and a later submission cannot tell a second such post from an edit of the first. Split a large file only between timestamps. Its result counts created, existing and skipped posts in total and by category, and reports `failed_count` and `pending_item_count`; the failures themselves are in the job's `failures` field.
+
+Posts with media are created pending at `mirror_state` -1. To complete one, read it with `rearvue_v1_get_item`: its `raw_data.attachments` lists each file's `key` and archive `path` (from `posts/media/`). Upload each file with `rearvue_v1_begin_media_upload` using that `key` as the `attachment_key`, then call `rearvue_v1_finalize_item_media` with the item's media manifest. Search with `{"service_ids": [<id>], "mirror_state": -1}` to find posts still pending. A pending post is not publicly visible and is not offered for moderation until its media is finalized. Only the importer creates items at -1: an item created by hand in a Facebook service starts at 0 and is moderated and shown like any other. MCP media accepts JPEG, PNG, WebP, GIF and MP4; convert any real AVIF image before uploading it (the admin upload converts AVIF itself). Finalization needs at least one media record, so a post none of whose files can be used either stays pending (hidden) or can be removed with `rearvue_v1_preview_delete` and `rearvue_v1_confirm_delete`. In the job's `failures`, a post-level failure gives the post's `timestamp` and an entry validation failure gives the entry's `index`.
+
+Example submission:
+
+```json
+{"domain_id": 3, "service_id": 9, "archive_base64": "W3sidGltZXN0YW1wIjogMTIzfV0=", "options": {"text_only": true}}
+```
+
 ## Service management
 
 Service creation accepts only `domain_id`, `name`, supported `type`, `live`, and `hide_unmoderated`. Updates require `expected_revision` and accept only `name`, `live`, and `hide_unmoderated`; type is immutable. `config`, `credentials`, and `state` are neither accepted nor returned. Service deletion is not exposed.
@@ -315,7 +327,7 @@ For supervised or batch execution, `--max-jobs N` exits after processing up to `
 
 Jobs store their operation name, domain/client ownership, bounded JSON payload and result, progress, warnings/failures, attempts, lease, heartbeat, terminal timestamps, and controlled artifact metadata. Claims use a guarded database update, so a queued job can be won only once. Before side effects, and again on every heartbeat, workers verify that the client remains enabled and unexpired, still has `domain:owner`, and still holds the domain grant; revoked jobs fail terminally with `authorization_revoked`. A dedicated lease-renewal thread heartbeats independently while a handler is blocked in provider or filesystem work. A later worker recovers genuinely expired leases, retries with bounded exponential backoff, and records a terminal `lease_expired` result after the attempt limit.
 
-The worker dispatches only names present in the in-process operation registry; stored payloads can never select a Python callable, management command, shell command, SQL statement, or filesystem path. Registered operations cover domain metadata refresh, bounded media mirroring, bounded link enrichment, NDJSON export, and Twitter archive import.
+The worker dispatches only names present in the in-process operation registry; stored payloads can never select a Python callable, management command, shell command, SQL statement, or filesystem path. Registered operations cover domain metadata refresh, bounded media mirroring, bounded link enrichment, NDJSON export, and Twitter and Facebook archive import.
 
 ### Retention and cleanup
 
@@ -336,7 +348,8 @@ The cleanup is safe to run repeatedly and alongside workers. Each run removes:
 | Idempotency records and their stored responses | After `MCP_IDEMPOTENCY_TTL_SECONDS`. |
 | Deletion previews | After `MCP_DESTRUCTIVE_PREVIEW_TTL_SECONDS`, whether used or not. |
 | Media upload sessions, finished or not | After `MCP_MEDIA_UPLOAD_TTL_SECONDS`. |
-| Twitter archive content in finished job payloads | When the job finishes. The worker's cleanup (until it has succeeded once) and `purge_mcp_state` also catch jobs finished before this behavior existed. |
+| Twitter and Facebook archive content in finished job payloads | When the job finishes. The worker's cleanup (until it has succeeded once) and `purge_mcp_state` also catch jobs finished before this behavior existed. |
+| Facebook admin-upload staging (`ArchiveMediaUpload`) | Staged chunks after `MCP_MEDIA_UPLOAD_TTL_SECONDS`; any upload records of posts no longer waiting for media. |
 
 File cleanup uses the same controlled-path checks as deletion: it never follows symlinks or removes anything outside `MCP_GENERATED_ROOT`. An artifact reference that fails those checks is dropped without touching the file and logged. Job rows and audit records are not removed.
 

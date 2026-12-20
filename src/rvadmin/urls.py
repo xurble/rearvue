@@ -2,6 +2,7 @@ from django.urls import path
 
 
 from .views import *
+from .facebook_views import facebook_connect, facebook_import, facebook_media
 
 urlpatterns = [
     # Examples:
@@ -14,6 +15,9 @@ urlpatterns = [
     path('flickr_return/',flickr_return, name='flickr_return'),
 
     path('twitter_connect/<int:iid>/', twitter_connect, name='twitter_connect'),
+    path('facebook_connect/<int:iid>/', facebook_connect, name='facebook_connect'),
+    path('facebook_connect/<int:iid>/import/', facebook_import, name='facebook_import'),
+    path('facebook_connect/<int:iid>/media/', facebook_media, name='facebook_media'),
 
     path('', admin_index, name='admin_index'),
     path('moderate/', moderate, name='moderate'),

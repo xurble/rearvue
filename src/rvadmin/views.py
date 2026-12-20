@@ -19,6 +19,7 @@ from django.utils import timezone
 from rearvue.utils import admin_page, make_link
 
 from rvsite.models import *
+from rvsite.models import AWAITING_ARCHIVE_MEDIA
 
 # Create your views here.
 
@@ -126,23 +127,34 @@ def moderate(request):
                 except ValueError:
                     continue
 
+        # A Facebook post still waiting for its files is never listed, so a decision for one
+        # can only come from a stale page: it is skipped rather than judged on its caption.
         items = RVItem.objects.filter(domain=request.domain, id__in=decisions)
         saved = 0
         with transaction.atomic():
-            for item in items.select_for_update():
+            waiting = items.filter(AWAITING_ARCHIVE_MEDIA).count()
+            for item in items.exclude(AWAITING_ARCHIVE_MEDIA).select_for_update():
                 item.moderated = True
                 item.public = decisions[item.id]
                 item.save(update_fields=["moderated", "public"])
                 saved += 1
 
         messages.success(request, f"Saved {saved} post{'' if saved == 1 else 's'}.")
+        if waiting:
+            messages.warning(
+                request,
+                f"Skipped {waiting} Facebook post{'' if waiting == 1 else 's'} still waiting for "
+                "media files; they can be moderated once their upload finishes.",
+            )
         return HttpResponseRedirect(request.get_full_path())
 
     # Absent means on; the form sends same_day=0 (then 1 if checked), so the
     # last value wins.
     same_day = request.GET.getlist("same_day", ["1"])[-1] != "0"
 
-    items = RVItem.objects.filter(domain=request.domain)
+    # A Facebook post still waiting for its files would be judged on its caption alone,
+    # so it is left out of every list until its media has arrived.
+    items = RVItem.objects.filter(domain=request.domain).exclude(AWAITING_ARCHIVE_MEDIA)
     if service is not None:
         items = items.filter(service=service)
     if status == "unmoderated":
@@ -181,8 +193,9 @@ def _with_moderation_details(items):
 
 def _group_with_same_day_posts(domain, page_items):
     """Group a page of filtered posts by day, adding every other post from the
-    domain made on those days (any service or state) so cross-posted
-    duplicates can be spotted. Returns [(day, items)], newest day first."""
+    domain made on those days (any service or state, except Facebook posts still
+    waiting for their media) so cross-posted duplicates can be spotted.
+    Returns [(day, items)], newest day first."""
     for item in page_items:
         item.is_companion = False
 
@@ -191,6 +204,7 @@ def _group_with_same_day_posts(domain, page_items):
         _with_moderation_details(
             RVItem.objects.filter(domain=domain, date_created__in=days)
             .exclude(id__in=[item.id for item in page_items])
+            .exclude(AWAITING_ARCHIVE_MEDIA)
         )
     ) if days else []
     for item in companions:

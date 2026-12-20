@@ -1,0 +1,328 @@
+{% extends "base.html" %}
+
+{% block content %}
+
+    <h3>Import Facebook Archive</h3>
+    <p>
+        Download your information from Facebook in <strong>JSON</strong> format, unzip it, and choose the
+        unzipped folder below. Your posts and their photos and videos are read from the folder and sent
+        to this site; nothing is fetched from Facebook, so private and friends-only posts import too.
+    </p>
+    <p>
+        Posts with photos or videos and memories you added a comment to are always imported.
+        Tick a box to import more. Posts imported before are left as they are, so you can
+        import a newer download, or the same one again to finish an interrupted upload.
+    </p>
+
+    {% if mcp_enabled %}
+        <div class="alert alert-info">
+            The MCP server is enabled on this site. For a very large archive or an unattended import,
+            an MCP client can use <code>rearvue_v1_submit_facebook_archive</code> and the chunked media
+            upload tools instead; see <code>docs/MCP.md</code>.
+        </div>
+    {% endif %}
+
+    <form id="fb-form">
+        <p>
+            <label for="fb-folder">Archive folder</label><br>
+            <input type="file" id="fb-folder" webkitdirectory directory multiple>
+        </p>
+        {% for name, label in options %}
+            <div class="checkbox">
+                <label><input type="checkbox" name="{{ name }}"> {{ label }}</label>
+            </div>
+        {% endfor %}
+        <button type="submit" class="btn btn-primary" id="fb-import" disabled>Import</button>
+    </form>
+
+    <div id="fb-progress-area" hidden>
+        <p id="fb-status" role="status"></p>
+        <progress id="fb-progress" value="0" max="1" style="width: 100%"></progress>
+    </div>
+    <div id="fb-report"></div>
+
+    {{ config|json_script:"fb-config" }}
+    <script>
+    (function () {
+        "use strict";
+        const config = JSON.parse(document.getElementById("fb-config").textContent);
+        const csrfToken = "{{ csrf_token }}";
+        const POSTS_FILE = /(^|\/)your_posts__check_ins__photos_and_videos_\d+\.json$/;
+        const MEDIA_MARKER = "posts/media/";
+        // Keep each posts batch well under the chunk size once JSON framing is added.
+        const BATCH_BYTES = Math.floor(config.chunkBytes * 0.9);
+
+        const form = document.getElementById("fb-form");
+        const folder = document.getElementById("fb-folder");
+        const button = document.getElementById("fb-import");
+        const status = document.getElementById("fb-status");
+        const progress = document.getElementById("fb-progress");
+        const report = document.getElementById("fb-report");
+        let postsFiles = [];
+        let mediaFiles = new Map();
+
+        function mediaPath(path) {
+            let index = path.indexOf(MEDIA_MARKER);
+            while (index > 0 && path[index - 1] !== "/") {
+                index = path.indexOf(MEDIA_MARKER, index + 1);
+            }
+            return index < 0 ? null : path.slice(index);
+        }
+
+        function setStatus(text, value, max) {
+            document.getElementById("fb-progress-area").hidden = false;
+            status.textContent = text;
+            if (max !== undefined) {
+                progress.max = Math.max(max, 1);
+                progress.value = value;
+            }
+        }
+
+        function element(tag, text) {
+            const node = document.createElement(tag);
+            if (text !== undefined) {
+                node.textContent = text;
+            }
+            return node;
+        }
+
+        folder.addEventListener("change", function () {
+            const files = Array.from(folder.files);
+            postsFiles = files.filter((file) => POSTS_FILE.test(file.webkitRelativePath || file.name));
+            mediaFiles = new Map();
+            for (const file of files) {
+                const path = mediaPath(file.webkitRelativePath || file.name);
+                if (path) {
+                    mediaFiles.set(path, file);
+                }
+            }
+            report.replaceChildren();
+            if (!postsFiles.length) {
+                button.disabled = true;
+                setStatus("This folder has no your_posts__check_ins__photos_and_videos JSON file. " +
+                    "Choose the unzipped folder of a JSON-format Facebook download.");
+                return;
+            }
+            button.disabled = false;
+            setStatus(`Found ${postsFiles.length} posts file(s) and ${mediaFiles.size} media file(s).`);
+        });
+
+        function options() {
+            const values = {};
+            for (const box of form.querySelectorAll("input[type=checkbox]")) {
+                values[box.name] = box.checked;
+            }
+            return values;
+        }
+
+        // Stops the whole import: nothing more can be sent until the user signs in again.
+        class SessionError extends Error {}
+
+        async function send(url, body, headers) {
+            const response = await fetch(url, {
+                method: "POST",
+                body: body,
+                credentials: "same-origin",
+                headers: Object.assign({"X-CSRFToken": csrfToken}, headers || {}),
+            });
+            if (response.redirected || response.status === 401 || response.status === 403) {
+                throw new SessionError("You are no longer signed in, or this page is out of date. Sign in again, " +
+                    "reload this page, and choose the folder again to resume.");
+            }
+            let result = null;
+            try {
+                result = await response.json();
+            } catch (error) {
+                throw new Error(`The server replied ${response.status} ${response.statusText}.`);
+            }
+            if (!response.ok || !result.ok) {
+                throw new Error((result.error && result.error.message) || `The server replied ${response.status}.`);
+            }
+            return result;
+        }
+
+        // Batches never split posts that share a timestamp: the server merges those.
+        function batches(entries) {
+            const groups = new Map();
+            for (const entry of entries) {
+                const key = entry && typeof entry === "object" ? entry.timestamp : undefined;
+                if (!groups.has(key)) {
+                    groups.set(key, []);
+                }
+                groups.get(key).push(entry);
+            }
+            const encoder = new TextEncoder();
+            const result = [];
+            let current = [];
+            let size = 0;
+            for (const group of groups.values()) {
+                const groupSize = encoder.encode(JSON.stringify(group)).length + group.length;
+                if (current.length && size + groupSize > BATCH_BYTES) {
+                    result.push(current);
+                    current = [];
+                    size = 0;
+                }
+                current.push(...group);
+                size += groupSize;
+            }
+            if (current.length) {
+                result.push(current);
+            }
+            return result;
+        }
+
+        async function uploadFile(item, file, blob, chosen) {
+            let offset = Math.min(file.received || 0, blob.size);
+            for (let attempts = 0; attempts < 2 * Math.ceil(blob.size / config.chunkBytes) + 4; attempts++) {
+                const body = new FormData();
+                body.append("item", item);
+                body.append("key", file.key);
+                body.append("offset", offset);
+                body.append("size", blob.size);
+                body.append("options", JSON.stringify(chosen));
+                body.append("chunk", blob.slice(offset, offset + config.chunkBytes), "chunk");
+                const result = await send(config.mediaUrl, body);
+                if (result.status !== "staging") {
+                    return result;
+                }
+                offset = result.received;
+            }
+            throw new Error("The upload made no progress.");
+        }
+
+        form.addEventListener("submit", async function (event) {
+            event.preventDefault();
+            const chosen = options();
+            button.disabled = true;
+            folder.disabled = true;
+            report.replaceChildren();
+            const imported = {};
+            const existing = {};
+            const skipped = {};
+            const pending = [];
+            const problems = [];
+            const missing = [];
+            const unfinished = new Set();
+            let failed = 0;
+            let stored = 0;
+            let rejected = 0;
+            let dropped = 0;
+            try {
+                // Read every posts file first: posts sharing a timestamp may be split across
+                // files, and must reach the server in one batch to be told apart.
+                const entries = [];
+                for (const postsFile of postsFiles) {
+                    setStatus(`Reading ${postsFile.name}…`, 0, 1);
+                    const fileEntries = JSON.parse(await postsFile.text());
+                    if (!Array.isArray(fileEntries)) {
+                        throw new Error(`${postsFile.name} is not a list of posts.`);
+                    }
+                    entries.push(...fileEntries);
+                }
+                {
+                    const parts = batches(entries);
+                    for (let index = 0; index < parts.length; index++) {
+                        setStatus("Importing posts…", index, parts.length);
+                        const result = await send(
+                            config.importUrl,
+                            JSON.stringify({entries: parts[index], options: chosen}),
+                            {"Content-Type": "application/json"},
+                        );
+                        for (const [name, count] of Object.entries(result.imported)) {
+                            imported[name] = (imported[name] || 0) + count;
+                        }
+                        for (const [name, count] of Object.entries(result.existing)) {
+                            existing[name] = (existing[name] || 0) + count;
+                        }
+                        for (const [name, count] of Object.entries(result.skipped)) {
+                            skipped[name] = (skipped[name] || 0) + count;
+                        }
+                        failed += result.failed_count;
+                        pending.push(...result.pending);
+                    }
+                }
+
+                const files = pending.flatMap((post) => post.files.map((file) => ({item: post.item, file})));
+                for (let index = 0; index < files.length; index++) {
+                    const {item, file} = files[index];
+                    setStatus(`Uploading media: file ${index + 1} of ${files.length}`, index, files.length);
+                    const blob = mediaFiles.get(file.path);
+                    if (!blob) {
+                        missing.push(file.path);
+                        unfinished.add(item);
+                        continue;
+                    }
+                    try {
+                        const result = await uploadFile(item, file, blob, chosen);
+                        if (result.item_status === "dropped") {
+                            dropped += 1;
+                        }
+                        if (result.status === "rejected") {
+                            rejected += 1;
+                            problems.push(`${file.path}: rejected (${result.error})`);
+                        } else if (result.status === "stored") {
+                            stored += 1;
+                        }
+                    } catch (error) {
+                        if (error instanceof SessionError) {
+                            throw error;
+                        }
+                        unfinished.add(item);
+                        problems.push(`${file.path}: ${error.message}`);
+                    }
+                }
+                setStatus("Import finished.", files.length, files.length);
+                showReport(imported, existing, skipped, failed, stored, rejected, missing, problems, dropped, unfinished.size);
+            } catch (error) {
+                const resume = error instanceof SessionError ? "" : " Choose the folder again to resume.";
+                setStatus(`Import stopped: ${error.message}${resume}`);
+                showReport(imported, existing, skipped, failed, stored, rejected, missing, problems, dropped, null);
+            } finally {
+                button.disabled = !postsFiles.length;
+                folder.disabled = false;
+            }
+        });
+
+        function showReport(imported, existing, skipped, failed, stored, rejected, missing, problems, dropped, waiting) {
+            const label = (name) => config.categoryLabels[name] || name;
+            const list = (entries) => {
+                const ul = element("ul");
+                for (const [name, count] of entries) {
+                    ul.append(element("li", `${label(name)}: ${count}`));
+                }
+                return ul;
+            };
+            report.replaceChildren(
+                element("h4", "Imported"), list(Object.entries(imported)),
+                element("h4", "Already imported, left unchanged"), list(Object.entries(existing)),
+                element("h4", "Not selected this time"), list(Object.entries(skipped)),
+                element("p", `Media files stored: ${stored}. Rejected: ${rejected}. ` +
+                    `Not found in the folder: ${missing.length}. Posts that failed to import: ${failed}.`),
+            );
+            if (waiting) {
+                report.append(element("p", `${waiting} post(s) are still waiting for media and stay hidden ` +
+                    "until it arrives."));
+            }
+            if (dropped) {
+                report.append(element("p", `${dropped} post(s) were kept hidden because none of their files ` +
+                    "could be used and the post would otherwise be empty or not selected. You can publish them " +
+                    "from their item pages."));
+            }
+            if (missing.length) {
+                report.append(element("p", "Posts waiting for these files stay hidden until you import again " +
+                    "with a folder that contains them:"));
+                const ul = element("ul");
+                missing.forEach((path) => ul.append(element("li", path)));
+                report.append(ul);
+            }
+            if (problems.length) {
+                report.append(element("h4", "Problems"));
+                const ul = element("ul");
+                problems.forEach((text) => ul.append(element("li", text)));
+                report.append(ul);
+            }
+        }
+    })();
+    </script>
+
+{% endblock %}

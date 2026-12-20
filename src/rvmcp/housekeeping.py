@@ -8,6 +8,7 @@ from django.conf import settings
 from django.utils import timezone
 
 from .capabilities import _generated_root, delete_controlled_artifact
+from .facebook_import import purge_archive_uploads
 from .jobs import release_finished_payloads
 from .media_import import purge_expired_media_uploads
 from .models import MCPDestructivePreview, MCPExportSnapshot, MCPIdempotencyRecord, MCPJob
@@ -110,6 +111,7 @@ def purge_expired_mcp_state(now=None, *, finished_payloads=True):
         "idempotency_records": lambda: _deleted_count(MCPIdempotencyRecord.objects.filter(expires_at__lte=now)),
         "destructive_previews": lambda: _deleted_count(MCPDestructivePreview.objects.filter(expires_at__lte=now)),
         "media_uploads": purge_expired_media_uploads,
+        "archive_media_uploads": lambda: purge_archive_uploads(now),
     }
     if finished_payloads:
         steps["job_payloads"] = release_finished_payloads

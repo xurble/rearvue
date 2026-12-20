@@ -43,6 +43,7 @@ from .capabilities import (
     list_media as list_media_records,
 )
 from .contracts import (
+    FacebookImportOptions,
     ItemCreateInput,
     ItemPatchInput,
     ItemSearchFilters,
@@ -58,6 +59,7 @@ from .contracts import (
 from .db import database_sync_to_async
 from .destruction import confirm_delete, preview_delete
 from .exports import export_json_page, submit_export
+from .facebook_import import submit_facebook_archive
 from .jobs import registered_operations
 from .media_import import (
     MAXIMUM_MEDIA_MANIFEST_RECORDS,
@@ -183,7 +185,7 @@ async def discover() -> dict[str, Any]:
                 "single_use_confirmation": True,
                 "irreversible": True,
             },
-            "importers": ["twitter_tweets_js"],
+            "importers": ["twitter_tweets_js", "facebook_posts_json"],
             "export_formats": ["json", "ndjson"],
         }
     return await _run(execute)
@@ -515,6 +517,28 @@ async def twitter_archive_submit(
             "ok": True,
             "job": serialize_job(
                 submit_twitter_archive(_client(), domain_id, service_id, archive_base64)
+            ),
+        }
+    )
+
+
+@mcp.tool(name="rearvue_v1_submit_facebook_archive", structured_output=True)
+async def facebook_archive_submit(
+    domain_id: int,
+    service_id: int,
+    archive_base64: str,
+    options: FacebookImportOptions | None = None,
+) -> dict[str, Any]:
+    """Submit one bounded Facebook posts JSON file to the shared asynchronous importer.
+
+    Posts with media are created pending. Upload each attachment listed in the item's
+    raw_data with its attachment_key, then finalize the item.
+    """
+    return await _run(
+        lambda: {
+            "ok": True,
+            "job": serialize_job(
+                submit_facebook_archive(_client(), domain_id, service_id, archive_base64, options)
             ),
         }
     )

@@ -9,7 +9,7 @@
             {% if i.title %}
                 <title>{{i.title}}</title>
             {% endif %}
-            <link>{{i.remote_url}}</link>
+            <link>{% if i.remote_url %}{{i.remote_url}}{% else %}{{ domain.public_origin }}{% url "show_item" year=i.date_created.year month=i.date_created.month day=i.date_created.day slug=i.slug %}{% endif %}</link>
             <author>{{domain.owner.get_full_name}}</author>
             <pubDate>{{i.datetime_created|feed_datetime}}</pubDate>
             <description>

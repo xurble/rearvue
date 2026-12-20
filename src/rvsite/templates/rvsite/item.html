@@ -12,6 +12,8 @@
                 &middot;
                 {% if item.is_publicly_visible %}
                     shown on the public site
+                {% elif item.public and item.is_awaiting_archive_media %}
+                    not on the public site: waiting for its media files
                 {% elif item.public and item.is_held_for_moderation %}
                     not on the public site: held until moderated
                 {% else %}

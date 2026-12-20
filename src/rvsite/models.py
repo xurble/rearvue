@@ -98,6 +98,7 @@ class RVService(RevisionedModel):
         TWITTER = "twitter", "Twitter archive"
         FLICKR = "flickr", "Flickr"
         INSTAGRAM = "instagram", "Instagram"
+        FACEBOOK = "facebook", "Facebook archive"
 
     name = models.CharField(max_length=512)
     domain = models.ForeignKey(RVDomain, on_delete=models.CASCADE)
@@ -167,6 +168,13 @@ class RVRelatedLink(PresentationLink):
 # Not yet moderated, from a service whose owner wants posts held until reviewed.
 HELD_FOR_MODERATION = models.Q(moderated=False, service__hide_unmoderated=True)
 
+# ``mirror_state`` of a Facebook archive post whose media is still being uploaded. Only the
+# archive importer sets it: an item created any other way starts at 0 and is moderated and
+# shown like any other. Facebook posts are mostly friends-only, so none of such a post is
+# shown, or offered for moderation, before its files arrive.
+ARCHIVE_MEDIA_PENDING = -1
+AWAITING_ARCHIVE_MEDIA = models.Q(mirror_state=ARCHIVE_MEDIA_PENDING)
+
 
 class RVItemQuerySet(models.QuerySet):
 
@@ -179,11 +187,12 @@ class RVItemQuerySet(models.QuerySet):
 
         An item is publicly visible when it is ``public`` and not held for
         moderation, i.e. a moderator has reviewed it or its service does not
-        require moderation. This is evaluated at query time so toggling
+        require moderation, and is not a Facebook archive post still waiting for its
+        media. This is evaluated at query time so toggling
         ``RVService.hide_unmoderated`` takes effect immediately without
         rewriting items.
         """
-        return self.filter(~HELD_FOR_MODERATION, public=True)
+        return self.filter(~HELD_FOR_MODERATION, ~AWAITING_ARCHIVE_MEDIA, public=True)
 
 
 class RVItem(RevisionedModel):
@@ -266,9 +275,14 @@ class RVItem(RevisionedModel):
         return not self.moderated and self.service.hide_unmoderated
 
     @property
+    def is_awaiting_archive_media(self):
+        """Mirrors ``AWAITING_ARCHIVE_MEDIA`` for a single loaded item."""
+        return self.mirror_state == ARCHIVE_MEDIA_PENDING
+
+    @property
     def is_publicly_visible(self):
         """Mirrors ``RVItemQuerySet.publicly_visible`` for a single loaded item."""
-        return self.public and not self.is_held_for_moderation
+        return self.public and not self.is_held_for_moderation and not self.is_awaiting_archive_media
 
     @property
     def display_title(self):
