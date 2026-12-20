@@ -2,6 +2,7 @@ import base64
 import binascii
 import hashlib
 import json
+import logging
 import os
 import secrets
 import tempfile
@@ -16,9 +17,9 @@ from django.utils.dateparse import parse_datetime
 
 from rvsite.models import RVDomain, RVItem, RVLink, RVMedia, RVService
 
-from .capabilities import _generated_root, serialize_link, serialize_media
+from .capabilities import _generated_root, delete_controlled_artifact, serialize_link, serialize_media
 from .jobs import enqueue_job
-from .models import MCPAuditRecord, MCPExportSnapshot, MCPExportSnapshotRecord
+from .models import MCPAuditRecord, MCPExportSnapshot, MCPExportSnapshotRecord, MCPJob
 from .services import (
     MCPServiceError,
     accessible_domain_ids,
@@ -31,6 +32,7 @@ from .services import (
     serialize_service,
 )
 
+logger = logging.getLogger(__name__)
 EXPORT_KINDS = ("domains", "services", "items", "media_manifest", "links")
 ASYNC_EXPORT_BATCH_SIZE = 500
 
@@ -371,7 +373,35 @@ def _write_async_export_records(handle, digest, client, normalized):
     return count
 
 
+def _discard_previous_artifact(job):
+    """Remove the artifact an earlier, unsuccessful attempt of this job wrote."""
+    if not job.artifact_path:
+        return
+    # Clear the reference only while this attempt holds the job and the reference is the
+    # one it read, so a paused attempt can never clear what a later attempt recorded.
+    cleared = MCPJob.objects.filter(
+        pk=job.pk, status=MCPJob.Status.RUNNING, lease_token=job.lease_token, artifact_path=job.artifact_path,
+    ).update(artifact_path="", artifact_sha256="", artifact_size=0, artifact_expires_at=None, updated_at=timezone.now())
+    if not cleared:
+        still_held = MCPJob.objects.filter(
+            pk=job.pk, status=MCPJob.Status.RUNNING, lease_token=job.lease_token,
+        ).exists()
+        if not still_held:
+            raise MCPServiceError("lease_lost", "This export attempt no longer holds the job.", retryable=True)
+        # The scheduled cleanup removed the expired artifact and its reference meanwhile.
+        job.artifact_path = ""
+        return
+    error = delete_controlled_artifact(job.artifact_path)
+    if error:
+        logger.warning("MCP export artifact cleanup failed", extra={"job_id": job.pk, "code": error})
+    job.artifact_path = ""
+    job.artifact_sha256 = ""
+    job.artifact_size = 0
+    job.artifact_expires_at = None
+
+
 def build_export_artifact(job, report):
+    _discard_previous_artifact(job)
     root, _data_root = _generated_root()
     folder = root / "exports" / str(job.domain_id)
     folder.mkdir(parents=True, exist_ok=True)
@@ -382,7 +412,7 @@ def build_export_artifact(job, report):
     count = 0
     digest = hashlib.sha256()
     try:
-        with tempfile.NamedTemporaryFile(dir=folder, prefix=".export-", delete=False) as handle:
+        with tempfile.NamedTemporaryFile(dir=folder, prefix=f".export-{job.id}-", delete=False) as handle:
             temporary = Path(handle.name)
             os.chmod(temporary, 0o600)
             normalized = normalize_export_filters(job.client, job.payload.get("filters"))
@@ -401,21 +431,52 @@ def build_export_artifact(job, report):
         if temporary is not None:
             temporary.unlink(missing_ok=True)
         raise
-    report(current=count, total=count)
-    job.artifact_path = str(destination.relative_to(root))
-    job.artifact_sha256 = digest.hexdigest()
-    job.artifact_size = destination.stat().st_size
-    job.artifact_expires_at = timezone.now() + timedelta(seconds=settings.MCP_ARTIFACT_TTL_SECONDS)
-    job.progress_total = count
-    job.save(
-        update_fields=[
-            "artifact_path", "artifact_sha256", "artifact_size", "artifact_expires_at",
-            "progress_total", "updated_at",
-        ]
-    )
+    relative = str(destination.relative_to(root))
+    try:
+        # Reporting checks the lease too: an attempt that fails here, or below, removes
+        # the file it wrote rather than leaving an unreferenced copy of the domain.
+        report(current=count, total=count)
+        _record_artifact(job, root, destination, digest, count)
+    except BaseException:
+        if not _artifact_recorded(job, relative):
+            destination.unlink(missing_ok=True)
+        raise
     return {
         "record_count": count,
         "sha256": job.artifact_sha256,
         "size": job.artifact_size,
         "resumable": True,
     }
+
+
+def _artifact_recorded(job, relative):
+    """Whether the job now refers to this file, as after an interrupt that arrived just
+    after it was recorded. If that cannot be checked, the file is kept: the orphan sweep
+    removes it later if nothing refers to it."""
+    try:
+        return MCPJob.objects.filter(pk=job.pk, artifact_path=relative).exists()
+    except Exception:
+        return True
+
+
+def _record_artifact(job, root, destination, digest, count):
+    job.artifact_path = str(destination.relative_to(root))
+    job.artifact_sha256 = digest.hexdigest()
+    job.artifact_size = destination.stat().st_size
+    job.artifact_expires_at = timezone.now() + timedelta(seconds=settings.MCP_ARTIFACT_TTL_SECONDS)
+    job.progress_total = count
+    # Only the attempt that still holds the lease may record its file. A stale attempt
+    # (its lease expired and another worker took the job) removes what it wrote, so no
+    # unreferenced file is left behind and the live attempt's fields are not overwritten.
+    recorded = MCPJob.objects.filter(
+        pk=job.pk, status=MCPJob.Status.RUNNING, lease_token=job.lease_token,
+    ).update(
+        artifact_path=job.artifact_path,
+        artifact_sha256=job.artifact_sha256,
+        artifact_size=job.artifact_size,
+        artifact_expires_at=job.artifact_expires_at,
+        progress_total=count,
+        updated_at=timezone.now(),
+    )
+    if not recorded:
+        raise MCPServiceError("lease_lost", "This export attempt no longer holds the job.", retryable=True)
