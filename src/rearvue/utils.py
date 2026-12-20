@@ -7,7 +7,7 @@ import socket
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import urljoin, urlparse, urlsplit, urlunparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -276,14 +276,32 @@ def write_media_content(local_path, content):
     return str(destination)
 
 
-def _resolve_domain(host_header):
+def _alt_domain_host(alt_domain):
+    """Return the lowercased host[:port] of an alt_domain, which may omit its scheme."""
+    alias = (alt_domain or "").strip()
+    if not alias:
+        return ""
     try:
-        return RVDomain.objects.get(name=host_header)
-    except RVDomain.DoesNotExist:
-        pass
-    qs = RVDomain.objects.filter(alt_domain__icontains=host_header).order_by("id")
-    if qs.exists():
-        return qs.first()
+        return urlsplit(alias if "://" in alias else "//" + alias).netloc.lower()
+    except ValueError:
+        return ""
+
+
+def _resolve_domain(host_header):
+    """Map a request host to the domain whose name or alt_domain host equals it.
+
+    The host is compared case-insensitively, port included, as the request sent it.
+    """
+    host = (host_header or "").strip().lower()
+    if not host:
+        return None
+    domain = RVDomain.objects.filter(name__iexact=host).order_by("id").first()
+    if domain is not None:
+        return domain
+    # Narrow the candidates in SQL, then require the alias host to match exactly.
+    for domain in RVDomain.objects.filter(alt_domain__icontains=host).order_by("id"):
+        if _alt_domain_host(domain.alt_domain) == host:
+            return domain
     return None
 
 
