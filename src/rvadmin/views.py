@@ -146,9 +146,10 @@ def moderate(request):
     if service is not None:
         items = items.filter(service=service)
     if status == "unmoderated":
-        items = items.filter(moderated=False)
+        # A Facebook post still waiting for its files would be judged on its caption alone.
+        items = items.filter(moderated=False).exclude(AWAITING_ARCHIVE_MEDIA)
     elif status == "held":
-        items = items.held_for_moderation()
+        items = items.held_for_moderation().exclude(AWAITING_ARCHIVE_MEDIA)
     elif status == "moderated":
         items = items.filter(moderated=True)
     items = _with_moderation_details(items).order_by("-datetime_created", "-id")

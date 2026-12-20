@@ -157,7 +157,8 @@ The page sends the posts in batches and then uploads only the photos and videos 
 a time in chunks of `ARCHIVE_UPLOAD_CHUNK_BYTES` (768 KiB by default), so it works behind Nginx's default 1 MB body
 limit. A post with media stays hidden until all its files arrive. Choosing the folder again resumes an interrupted
 upload, and importing a newer download adds new posts: posts already imported are never changed. (A post still
-waiting for media is left out if none of its files can be used and it was not selected as a text post when imported.)
+waiting for media is kept hidden if none of its files can be used and it would not be imported as a text post, either
+under the boxes ticked when it was imported or under those ticked now; you can still publish it from its item page.)
 Shared links get previews from `update_content`. Video posters need FFmpeg, as for MCP media.
 
 ### Flickr (`type = flickr`)

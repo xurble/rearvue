@@ -438,10 +438,15 @@ def controlled_generated_media_path(media, stored_path):
 
 
 def _upright(image):
-    """Apply the EXIF orientation, keeping the image as it is if its EXIF is unreadable."""
+    """Apply the EXIF orientation, keeping the image as it is if its EXIF is unreadable.
+
+    The pixels are decoded first, outside the ``try``, so corrupt image data still
+    raises: only a failure to read or apply the EXIF orientation is tolerated.
+    """
+    image.load()
     try:
         return ImageOps.exif_transpose(image)
-    except IMAGE_DECODE_ERRORS:
+    except (*IMAGE_DECODE_ERRORS, KeyError, TypeError):
         return image
 
 

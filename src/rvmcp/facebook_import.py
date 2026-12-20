@@ -437,7 +437,10 @@ def release_if_complete(item, options):
     """Release a pending item once each attachment is stored or rejected.
 
     Returns ``"released"``, ``"pending"``, or ``"dropped"`` when every file was rejected
-    and the post no longer qualifies without its media. A dropped item was never shown.
+    and the post no longer qualifies without its media. A dropped post was never shown;
+    it is kept as a hidden (non-public) item, so the owner can still publish it and later
+    imports count it as already imported instead of creating it and asking for its files
+    again. One the owner has edited or moderated while it was pending is released as is.
     """
     if item.mirror_state != 0:
         return "released"
@@ -459,8 +462,13 @@ def release_if_complete(item, options):
         return "pending"
     if keys and not stored:
         category = post_category(raw["kind"], raw.get("commentary", False), has_media=False)
-        if not raw.get("keep_without_media") and not qualifies(category, options):
-            item.delete()
+        wanted = raw.get("keep_without_media") or qualifies(category, options)
+        if not wanted and not item.edited and not item.moderated:
+            item.public = False
+            item.mirror_state = _released_state(item, raw)
+            item.mcp_media_completed = False
+            item.save(update_fields=["public", "mirror_state", "mcp_media_completed"])
+            item.archive_media_uploads.all().delete()
             return "dropped"
     item.mirror_state = _released_state(item, raw)
     item.mcp_media_completed = bool(stored)

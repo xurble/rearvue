@@ -323,13 +323,18 @@ class FacebookMediaTests(FacebookTestMixin, TestCase):
         self.assertEqual((item.mirror_state, item.mcp_media_completed), (2, False))
         self.assertFalse(item.rvmedia_set.exists())
 
-    def test_rejected_file_drops_a_never_shown_post_that_no_longer_qualifies(self):
+    def test_rejected_file_hides_a_never_shown_post_that_no_longer_qualifies(self):
         RVItem.objects.filter(service=self.service).delete()
         import_facebook_posts(self.service, archive(), {})
         item = self.item(1003)
         result = self.send(item, "posts/media/Mobile/e.jpg", b"not an image at all", {})
         self.assertEqual(result["item_status"], "dropped")
-        self.assertFalse(RVItem.objects.filter(pk=item.pk).exists())
+        item.refresh_from_db()
+        self.assertEqual((item.public, item.mirror_state, item.mcp_media_completed), (False, 2, False))
+        self.assertFalse(RVItem.objects.publicly_visible().filter(pk=item.pk).exists())
+        again = import_facebook_posts(self.service, archive(), {})
+        self.assertEqual(again["created_count"], 0)
+        self.assertNotIn(item.pk, [pending.pk for pending in again["pending_items"]])
 
     def test_oversized_and_empty_files_are_rejected_without_their_bytes(self):
         item = self.item(1004)
@@ -828,3 +833,77 @@ class FacebookReviewRoundTwoTests(FacebookTestMixin, TestCase):
         image = Image.new("RGB", (4, 2))
         with patch("rvmcp.capabilities.ImageOps.exif_transpose", side_effect=SyntaxError("bad exif")):
             self.assertIs(_upright(image), image)
+
+
+
+def corrupt_idat_png():
+    """A PNG whose compressed pixel data is damaged but whose checksums are all valid,
+    so ``verify()`` passes and only decoding the pixels fails."""
+    import struct
+    import zlib
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (64, 64), "purple").save(buffer, "PNG")
+    content = bytearray(buffer.getvalue())
+    start = content.index(b"IDAT") - 4
+    length = struct.unpack(">I", content[start:start + 4])[0]
+    data = bytearray(content[start + 8:start + 8 + length])
+    for index in range(2, len(data)):
+        data[index] ^= 0x5A
+    crc = struct.pack(">I", zlib.crc32(b"IDAT" + bytes(data)) & 0xFFFFFFFF)
+    content[start + 8:start + 12 + length] = bytes(data) + crc
+    return bytes(content)
+
+
+class FacebookReviewRoundThreeTests(FacebookTestMixin, TestCase):
+    def test_corrupt_pixel_data_with_valid_checksums_is_rejected(self):
+        from .capabilities import _media_poster
+
+        content = corrupt_idat_png()
+        with self.assertRaises(MCPServiceError) as raised:
+            _media_poster(content, None, 1)
+        self.assertEqual(raised.exception.code, "invalid_media")
+        import_facebook_posts(self.service, archive(), {"text_only": True})
+        item = self.item(1003)
+        result = receive_media_chunk(
+            self.service, item.pk, attachment_key("posts/media/Mobile/e.jpg"), 0, len(content), content, {"text_only": True},
+        )
+        self.assertEqual((result["status"], result["error"]), ("rejected", "invalid_media"))
+        self.assertFalse(item.rvmedia_set.exists())
+
+    def test_admin_status_says_a_pending_post_is_waiting_for_media(self):
+        import_facebook_posts(self.service, archive())
+        item = self.item(1001)
+        self.assertFalse(item.is_publicly_visible)
+        owner = Client(HTTP_HOST="archive.example")
+        owner.force_login(self.owner)
+        day = item.date_created
+        response = owner.get(f"/rv/{day.year}/{day.month}/{day.day}/{item.slug}/")
+        self.assertContains(response, "waiting for its media files")
+        self.assertNotContains(response, "shown on the public site")
+
+    def test_moderation_queues_leave_out_posts_waiting_for_media(self):
+        self.service.hide_unmoderated = True
+        self.service.save(update_fields=["hide_unmoderated"])
+        import_facebook_posts(self.service, archive(), {"text_only": True})
+        pending, released = self.item(1001), self.item(1012)
+        owner = Client(HTTP_HOST="archive.example")
+        owner.force_login(self.owner)
+        for status in ("unmoderated", "held"):
+            with self.subTest(status=status):
+                response = owner.get("/rvadmin/moderate/", {"status": status, "same_day": "0"})
+                listed = {item.pk for item in response.context["page_obj"]}
+                self.assertNotIn(pending.pk, listed)
+                self.assertIn(released.pk, listed)
+
+    def test_a_post_edited_while_pending_is_released_not_hidden(self):
+        RVItem.objects.filter(service=self.service).delete()
+        import_facebook_posts(self.service, archive(), {})
+        item = self.item(1003)
+        RVItem.objects.filter(pk=item.pk).update(edited=True, caption="My own words")
+        result = receive_media_chunk(
+            self.service, item.pk, attachment_key("posts/media/Mobile/e.jpg"), 0, 5, b"junk!", {},
+        )
+        self.assertEqual(result["item_status"], "released")
+        item.refresh_from_db()
+        self.assertEqual((item.public, item.caption, item.mirror_state), (True, "My own words", 2))

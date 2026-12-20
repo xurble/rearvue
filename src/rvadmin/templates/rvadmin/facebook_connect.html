@@ -201,7 +201,12 @@
             const skipped = {};
             const pending = [];
             const problems = [];
+            const missing = [];
+            const unfinished = new Set();
             let failed = 0;
+            let stored = 0;
+            let rejected = 0;
+            let dropped = 0;
             try {
                 // Read every posts file first: posts sharing a timestamp may be split across
                 // files, and must reach the server in one batch to be told apart.
@@ -238,11 +243,6 @@
                 }
 
                 const files = pending.flatMap((post) => post.files.map((file) => ({item: post.item, file})));
-                const missing = [];
-                let stored = 0;
-                let rejected = 0;
-                let dropped = 0;
-                const unfinished = new Set();
                 for (let index = 0; index < files.length; index++) {
                     const {item, file} = files[index];
                     setStatus(`Uploading media: file ${index + 1} of ${files.length}`, index, files.length);
@@ -276,7 +276,7 @@
             } catch (error) {
                 const resume = error instanceof SessionError ? "" : " Choose the folder again to resume.";
                 setStatus(`Import stopped: ${error.message}${resume}`);
-                showReport(imported, existing, skipped, failed, 0, 0, [], problems, 0, null);
+                showReport(imported, existing, skipped, failed, stored, rejected, missing, problems, dropped, null);
             } finally {
                 button.disabled = !postsFiles.length;
                 folder.disabled = false;
@@ -304,8 +304,9 @@
                     "until it arrives."));
             }
             if (dropped) {
-                report.append(element("p", `${dropped} post(s) were left out because none of their files ` +
-                    "could be used and the post would otherwise be empty or not selected."));
+                report.append(element("p", `${dropped} post(s) were kept hidden because none of their files ` +
+                    "could be used and the post would otherwise be empty or not selected. You can publish them " +
+                    "from their item pages."));
             }
             if (missing.length) {
                 report.append(element("p", "Posts waiting for these files stay hidden until you import again " +

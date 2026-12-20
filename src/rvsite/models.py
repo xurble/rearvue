@@ -191,9 +191,14 @@ class RVItem(RevisionedModel):
         return not self.moderated and self.service.hide_unmoderated
 
     @property
+    def is_awaiting_archive_media(self):
+        """Mirrors ``AWAITING_ARCHIVE_MEDIA`` for a single loaded item."""
+        return self.service.type == "facebook" and self.mirror_state == 0
+
+    @property
     def is_publicly_visible(self):
         """Mirrors ``RVItemQuerySet.publicly_visible`` for a single loaded item."""
-        return self.public and not self.is_held_for_moderation
+        return self.public and not self.is_held_for_moderation and not self.is_awaiting_archive_media
 
     @property
     def display_title(self):
