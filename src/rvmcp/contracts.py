@@ -100,3 +100,10 @@ class ServicePatchInput(TypedDict, total=False):
 class MediaManifestEntry(TypedDict):
     id: int
     revision: int
+
+
+class FacebookImportOptions(TypedDict, total=False):
+    text_only: NotRequired[bool]
+    reposts_without_commentary: NotRequired[bool]
+    reposts_with_commentary: NotRequired[bool]
+    cross_posts: NotRequired[bool]

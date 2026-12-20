@@ -540,6 +540,7 @@ class MCPTransportContractTests(MCPTestMixin, TransactionTestCase):
                 "rearvue_v1_export_json",
                 "rearvue_v1_submit_export",
                 "rearvue_v1_submit_twitter_archive",
+                "rearvue_v1_submit_facebook_archive",
                 "rearvue_v1_preview_delete",
                 "rearvue_v1_confirm_delete",
             },
@@ -556,7 +557,7 @@ class MCPTransportContractTests(MCPTestMixin, TransactionTestCase):
         self.assertEqual(structured["limits"]["maximum_request_body_bytes"], 3 * 1024 * 1024)
         self.assertEqual(structured["limits"]["maximum_archive_bytes"], 2 * 1024 * 1024)
         self.assertEqual(structured["limits"]["maximum_export_snapshot_records"], 10_000)
-        self.assertEqual(structured["importers"], ["twitter_tweets_js"])
+        self.assertEqual(structured["importers"], ["twitter_tweets_js", "facebook_posts_json"])
         self.assertEqual(structured["export_formats"], ["json", "ndjson"])
         self.assertTrue(structured["deletion"]["preview_required"])
 

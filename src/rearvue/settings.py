@@ -114,6 +114,9 @@ MCP_MAX_IMAGE_PIXELS = getattr(settings_server, "MCP_MAX_IMAGE_PIXELS", 40_000_0
 MCP_MAX_LINK_RESPONSE_BYTES = getattr(settings_server, "MCP_MAX_LINK_RESPONSE_BYTES", 1024 * 1024)
 MCP_MAX_ARCHIVE_BYTES = getattr(settings_server, "MCP_MAX_ARCHIVE_BYTES", 2 * 1024 * 1024)
 MCP_MAX_ARCHIVE_RECORDS = getattr(settings_server, "MCP_MAX_ARCHIVE_RECORDS", 10_000)
+# The admin Facebook importer sends posts and media in requests no larger than about this
+# many bytes, so it works behind a proxy with Nginx's default 1 MB body limit.
+ARCHIVE_UPLOAD_CHUNK_BYTES = getattr(settings_server, "ARCHIVE_UPLOAD_CHUNK_BYTES", 768 * 1024)
 MCP_ARTIFACT_TTL_SECONDS = getattr(settings_server, "MCP_ARTIFACT_TTL_SECONDS", 24 * 60 * 60)
 MCP_EXPORT_SNAPSHOT_TTL_SECONDS = getattr(
     settings_server, "MCP_EXPORT_SNAPSHOT_TTL_SECONDS", 24 * 60 * 60

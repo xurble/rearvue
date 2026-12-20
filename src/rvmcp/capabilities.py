@@ -5,6 +5,7 @@ import io
 import json
 import os
 import secrets
+import struct
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -32,6 +33,20 @@ from .services import (
     require_domain,
     require_scope,
     serialize_service,
+)
+
+# Pillow and its format plugins report corrupt content with any of these, for example
+# SyntaxError for a PNG chunk with a bad checksum and EOFError or struct.error for a
+# truncated GIF or WebP. All of them mean the bytes can never be decoded.
+IMAGE_DECODE_ERRORS = (
+    Image.DecompressionBombError,
+    UnidentifiedImageError,
+    OSError,
+    ValueError,
+    SyntaxError,
+    EOFError,
+    IndexError,
+    struct.error,
 )
 
 SUPPORTED_MEDIA = (
@@ -369,7 +384,7 @@ def _inspect_media(content):
                 image.verify()
         except MCPServiceError:
             raise
-        except (Image.DecompressionBombError, UnidentifiedImageError, OSError, ValueError) as exc:
+        except IMAGE_DECODE_ERRORS as exc:
             raise MCPServiceError("invalid_media", "Image content is corrupt or does not match its signature.") from exc
     return kind
 
@@ -422,16 +437,24 @@ def controlled_generated_media_path(media, stored_path):
     return candidate
 
 
+def _upright(image):
+    """Apply the EXIF orientation, keeping the image as it is if its EXIF is unreadable."""
+    try:
+        return ImageOps.exif_transpose(image)
+    except IMAGE_DECODE_ERRORS:
+        return image
+
+
 def _media_poster(content, path, media_type):
     if media_type == 1:
         try:
             with Image.open(io.BytesIO(content)) as image:
-                image = ImageOps.exif_transpose(image)
+                image = _upright(image)
                 image.thumbnail((POSTER_DIMENSION, POSTER_DIMENSION))
                 poster = io.BytesIO()
                 image.convert("RGB").save(poster, format="JPEG")
                 return poster.getvalue()
-        except (Image.DecompressionBombError, OSError, ValueError) as exc:
+        except IMAGE_DECODE_ERRORS as exc:
             raise MCPServiceError("invalid_media", "The image could not be decoded.") from exc
 
     # Force the MP4 demuxer and disable external track references. Only the

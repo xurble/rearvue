@@ -358,7 +358,8 @@ def media_mirror(job, report):
     skipped = 0
     for index, item in enumerate(items, start=1):
         try:
-            if item.mcp_media_completed:
+            # Facebook media comes only from the archive, never from a provider.
+            if item.mcp_media_completed or item.service.type == "facebook":
                 skipped += 1
                 report(current=index, total=len(items))
                 continue
@@ -434,6 +435,20 @@ def twitter_archive_import(job, report):
 
     try:
         result = run_twitter_archive_job(job, report)
+    except MCPServiceError as exc:
+        raise JobExecutionError(exc.message, retryable=exc.retryable, code=exc.code) from exc
+    job.failures = result.pop("failures")
+    job.save(update_fields=["failures", "updated_at"])
+    return result
+
+
+@register_job("facebook_archive_import")
+def facebook_archive_import(job, report):
+    from .facebook_import import run_facebook_archive_job
+    from .services import MCPServiceError
+
+    try:
+        result = run_facebook_archive_job(job, report)
     except MCPServiceError as exc:
         raise JobExecutionError(exc.message, retryable=exc.retryable, code=exc.code) from exc
     job.failures = result.pop("failures")

@@ -139,6 +139,27 @@ The “Connect” action in the template is a stub (“Broken :(”).
 
 After import, `update_content` runs mirroring and link discovery for Twitter items when you skip nothing.
 
+### Facebook (`type = facebook`)
+
+There is no live Facebook API; import is from a **Facebook data download** in JSON format.
+Nothing is fetched from Facebook, so private and friends-only posts import like public ones.
+
+1. In Django **admin**, add an **RV service** with **type** `facebook` and the correct **domain**.
+2. In Facebook, download your information in **JSON** format (at least *Your Facebook activity › Posts*) and unzip it.
+3. Visit `/rvadmin/facebook_connect/<service_id>/`, choose the unzipped folder, tick any extra kinds of post, and press **Import**.
+
+Posts with photos or videos, and memories you commented on, are always imported. Checkboxes add text-only posts,
+reposts with or without commentary (shared links, shared posts and memories), and posts cross-posted from other
+apps such as Instagram and Twitter. Posts written on other people's profiles or in groups, shares with nothing to
+show, and empty check-ins are never imported.
+
+The page sends the posts in batches and then uploads only the photos and videos the selected posts need, one file at
+a time in chunks of `ARCHIVE_UPLOAD_CHUNK_BYTES` (768 KiB by default), so it works behind Nginx's default 1 MB body
+limit. A post with media stays hidden until all its files arrive. Choosing the folder again resumes an interrupted
+upload, and importing a newer download adds new posts: posts already imported are never changed. (A post still
+waiting for media is left out if none of its files can be used and it was not selected as a text post when imported.)
+Shared links get previews from `update_content`. Video posters need FFmpeg, as for MCP media.
+
 ### Flickr (`type = flickr`)
 
 1. Configure **FLICKR_KEY** and **FLICKR_SECRET** in `settings_server`.

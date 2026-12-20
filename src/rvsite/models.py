@@ -67,6 +67,7 @@ class RVService(RevisionedModel):
         TWITTER = "twitter", "Twitter archive"
         FLICKR = "flickr", "Flickr"
         INSTAGRAM = "instagram", "Instagram"
+        FACEBOOK = "facebook", "Facebook archive"
 
     name = models.CharField(max_length=512)
     domain = models.ForeignKey(RVDomain, on_delete=models.CASCADE)
@@ -86,6 +87,10 @@ class RVService(RevisionedModel):
 # Not yet moderated, from a service whose owner wants posts held until reviewed.
 HELD_FOR_MODERATION = models.Q(moderated=False, service__hide_unmoderated=True)
 
+# A Facebook archive post whose media is still being uploaded. Facebook posts are
+# mostly friends-only, so none of a post is shown before its files arrive.
+AWAITING_ARCHIVE_MEDIA = models.Q(service__type="facebook", mirror_state=0)
+
 
 class RVItemQuerySet(models.QuerySet):
 
@@ -98,11 +103,12 @@ class RVItemQuerySet(models.QuerySet):
 
         An item is publicly visible when it is ``public`` and not held for
         moderation, i.e. a moderator has reviewed it or its service does not
-        require moderation. This is evaluated at query time so toggling
+        require moderation, and is not a Facebook archive post still waiting for its
+        media. This is evaluated at query time so toggling
         ``RVService.hide_unmoderated`` takes effect immediately without
         rewriting items.
         """
-        return self.filter(~HELD_FOR_MODERATION, public=True)
+        return self.filter(~HELD_FOR_MODERATION, ~AWAITING_ARCHIVE_MEDIA, public=True)
 
 
 class RVItem(RevisionedModel):

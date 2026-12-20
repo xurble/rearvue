@@ -37,6 +37,11 @@ class Command(BaseCommand):
             help="Skip Flickr updates",
         )
         parser.add_argument(
+            "--skip-facebook",
+            action="store_true",
+            help="Skip Facebook link previews",
+        )
+        parser.add_argument(
             "--skip-cleanup",
             action="store_true",
             help="Skip domain cleanup and RSS generation",
@@ -72,6 +77,11 @@ class Command(BaseCommand):
 
             self._run_phase("flickr-update", update_flickr, failed_phases)
             self._run_phase("flickr-mirror", mirror_flickr, failed_phases)
+
+        if not options["skip_facebook"]:
+            from rvservices.facebook_service import find_facebook_links
+
+            self._run_phase("facebook-links", find_facebook_links, failed_phases)
 
         if not options["skip_cleanup"]:
             for domain in RVDomain.objects.all():

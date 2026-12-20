@@ -193,6 +193,10 @@ For an existing Twitter service, the connect page labels live connection as brok
 
 On an item page, superusers see the item's public/hidden and moderated state, and whether it is currently shown on the public site (it is not while hidden, or while unmoderated on a service with `hide_unmoderated`). `POST /rvadmin/item_status/<id>/` sets `public` from `visibility` (`public` or `hidden`; anything else changes nothing) and sets `moderated` only when the `moderated` checkbox is sent. The checkbox starts ticked, so saving counts as a moderation decision unless it is unticked to send the item back to the moderation queue. Only items in the selected domain can be changed. The user is redirected to a safe same-host referrer or the admin index.
 
+### ADM-009 — Facebook archive import
+
+For an existing Facebook service, `/rvadmin/facebook_connect/<id>/` offers a folder picker and four options, all off by default: text-only posts, reposts without commentary, reposts with commentary, and cross-posts from other apps. When `MCP_ENABLED` is true the page also points to the MCP importer. The page's script finds `your_posts__check_ins__photos_and_videos_N.json` in the chosen folder, sends its entries to `POST …/import/` in JSON batches that never split posts sharing a timestamp, then sends each file that pending posts still need to `POST …/media/` in ordered chunks of at most `ARCHIVE_UPLOAD_CHUNK_BYTES`. Both endpoints require a superuser, CSRF and a Facebook service in the request's domain. See ING-008.
+
 ## 7. Ingestion and scheduled processing
 
 ### ING-001 — Main update command
@@ -236,6 +240,12 @@ The exact accessible history and media set depend on the external Instagram API 
 ### ING-007 — Instagram reset
 
 `python manage.py reset_instagram_graph --confirm` is intentionally destructive. Without `--confirm` it refuses to run. With confirmation, it finds all Instagram services across domains, clears domain poster references to their items, cascades deletion of services/items/links/media rows, and attempts to delete referenced files from disk.
+
+### ING-008 — Facebook archive ingestion
+
+`rvmcp.facebook_import.import_facebook_posts` is shared by the admin page and the `rearvue_v1_submit_facebook_archive` MCP job. Entries with the same timestamp, title and text are merged. Each post is classified from Facebook's English activity title and its attachments, and imported only if its category's options are selected: posts with media and memories with commentary always; text-only posts, reposts with or without commentary, and cross-posts with media by their option, and text-only cross-posts only with both the cross-post and text-only options; posts on other profiles or groups, shares without commentary, and empty posts never. `item_id` is the timestamp, with a short content hash when several posts share it; a later import finds an item by either form and the stored content signature, so a post keeps its item when the posts sharing its timestamp change. Captions repair the export's Latin-1 mis-encoding, reduce mentions to names, escape and link URLs, quote a memory's original caption and date, and name the place. `remote_url` is blank. `raw_data` stores the classification, the attachment keys and paths, and the source entries without `upload_ip`.
+
+Posts already imported are never changed. A post with media is created at state 0 and released (state 2, `mcp_media_completed`) once each attachment is stored or rejected; if all are rejected it is released only if it qualified without media under the options it was imported with, or does under the current ones, otherwise deleted. Until released it is not publicly visible anywhere: `publicly_visible()` excludes Facebook items at state 0, so the home page, item page, feed and media endpoint leave it out. The admin upload stages chunks in `ArchiveMediaUpload`, bounded per service, converts AVIF to JPEG, validates content by signature, and stores files in private generated storage, so media of unreleased or non-public posts is not served to visitors. Link shares wait at state 1 until `update_content` (`facebook-links`, skipped by `--skip-facebook`) adds previews; a link without a preview stays bare and the item still advances.
 
 ## 8. Network and security behavior
 

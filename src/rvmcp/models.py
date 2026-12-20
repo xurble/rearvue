@@ -208,3 +208,41 @@ class MCPMediaChunk(models.Model):
         constraints = [
             models.UniqueConstraint(fields=("upload", "offset"), name="rvmcp_upload_chunk_offset_unique"),
         ]
+
+
+class ArchiveMediaUpload(models.Model):
+    """A media file the admin archive importer is receiving in chunks, or has rejected.
+
+    A staging row holds bytes until the file is complete and stored. A rejected row is a
+    receipt that lets a pending item be released without the file; it is removed when the
+    item is released.
+    """
+
+    class Status(models.TextChoices):
+        STAGING = "staging", "Staging"
+        REJECTED = "rejected", "Rejected"
+
+    item = models.ForeignKey(RVItem, on_delete=models.CASCADE, related_name="archive_media_uploads")
+    attachment_key = models.CharField(max_length=128)
+    size = models.PositiveBigIntegerField()
+    received = models.PositiveBigIntegerField(default=0)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.STAGING)
+    error_code = models.CharField(max_length=32, blank=True)
+    expires_at = models.DateTimeField(db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("item", "attachment_key"), name="rvmcp_archive_upload_item_key_unique"),
+        ]
+
+
+class ArchiveMediaChunk(models.Model):
+    upload = models.ForeignKey(ArchiveMediaUpload, on_delete=models.CASCADE, related_name="chunks")
+    offset = models.PositiveBigIntegerField()
+    data = models.BinaryField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("upload", "offset"), name="rvmcp_archive_chunk_offset_unique"),
+        ]
