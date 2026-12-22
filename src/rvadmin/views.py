@@ -338,6 +338,8 @@ def instagram_oauth_start(request):
 @admin_page
 def instagram_oauth_return(request):
     """OAuth callback: exchange code, store long-lived token on RVService."""
+    # The stored state is single-use: every callback, good or bad, removes it
+    expected_state = request.session.pop("instagram_oauth_state", None)
     if request.GET.get("error"):
         messages.error(
             request,
@@ -347,7 +349,7 @@ def instagram_oauth_return(request):
 
     code = request.GET.get("code")
     state = request.GET.get("state")
-    if not code or state != request.session.get("instagram_oauth_state"):
+    if not code or not state or state != expected_state:
         messages.error(request, "Invalid Instagram OAuth response.")
         return HttpResponseRedirect(reverse("admin_index"))
 
