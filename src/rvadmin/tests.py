@@ -637,3 +637,66 @@ class ContextualizeItemTests(TestCase):
             self.client.post(self.url, {"link": "https://new.example/"}, HTTP_HOST="example.com")
         self.assertEqual(self.context_urls(), ["https://new.example/"])
 
+
+
+@override_settings(**PAGE_RENDER_SETTINGS)
+class InstagramOAuthReturnTests(TestCase):
+    def setUp(self):
+        User = get_user_model()
+        self.admin = User.objects.create_superuser(username="admin", password="pw")
+        self.domain = RVDomain.objects.create(name="example.com", owner=self.admin)
+        self.service = RVService.objects.create(name="Instagram", type="instagram", domain=self.domain)
+        self.client.force_login(self.admin)
+        self.url = reverse("instagram_oauth_return")
+        self.exchange = patch(
+            "rvservices.instagram_oauth.exchange_code_for_short_lived_token",
+            return_value={"access_token": "short"},
+        )
+        self.long_lived = patch(
+            "rvservices.instagram_graph_service.exchange_short_lived_for_long_lived",
+            return_value={"access_token": "long", "expires_in": 3600},
+        )
+        self.me = patch(
+            "rvservices.instagram_graph_service.fetch_me",
+            return_value={"id": "999", "username": "someone_else"},
+        )
+        for patcher in (self.exchange, self.long_lived, self.me):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def set_session(self, **values):
+        session = self.client.session
+        session.update(values)
+        session.save()
+
+    def callback(self, **params):
+        return self.client.get(self.url, {"code": "abc", **params}, HTTP_HOST="example.com")
+
+    def assert_not_connected(self):
+        self.service.refresh_from_db()
+        self.assertNotIn("user_id", self.service.config)
+        self.assertNotIn("access_token", self.service.credentials)
+
+    def test_no_state_is_rejected_when_the_session_has_none(self):
+        self.set_session(instagram_service_id=self.service.id)
+        self.callback()
+        self.assert_not_connected()
+
+    def test_matching_state_connects(self):
+        self.set_session(instagram_service_id=self.service.id, instagram_oauth_state="s1")
+        self.callback(state="s1")
+        self.service.refresh_from_db()
+        self.assertEqual(self.service.config["user_id"], "999")
+        self.assertNotIn("instagram_oauth_state", self.client.session)
+
+    def test_state_is_cleared_after_a_failed_callback(self):
+        self.set_session(instagram_service_id=self.service.id, instagram_oauth_state="s1")
+        self.callback(state="wrong")
+        self.assertNotIn("instagram_oauth_state", self.client.session)
+        self.callback(state="s1")
+        self.assert_not_connected()
+
+    def test_state_is_cleared_after_an_error_callback(self):
+        self.set_session(instagram_service_id=self.service.id, instagram_oauth_state="s1")
+        self.client.get(self.url, {"error": "access_denied"}, HTTP_HOST="example.com")
+        self.assertNotIn("instagram_oauth_state", self.client.session)
