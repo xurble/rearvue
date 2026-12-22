@@ -10,6 +10,7 @@ from django.utils.http import url_has_allowed_host_and_scheme
 
 from flickrapi import FlickrAPI
 
+import logging
 import secrets
 from datetime import timedelta
 
@@ -20,8 +21,11 @@ from rearvue.utils import admin_page, make_link
 
 from rvsite.models import *
 from rvsite.models import AWAITING_ARCHIVE_MEDIA
+from rvservices.results import log_safe_exception
 
 # Create your views here.
+
+logger = logging.getLogger(__name__)
 
 import rvservices.instagram_graph_service
 import rvservices.instagram_oauth
@@ -397,7 +401,10 @@ def instagram_oauth_return(request):
         )
         return HttpResponseRedirect(reverse("admin_index"))
     except Exception as e:
-        messages.error(request, f"Instagram OAuth failed: {e}")
+        # A requests error names the URL, and the query string holds the
+        # client secret and the token: log the error type, show no details
+        log_safe_exception(logger, "Instagram OAuth failed service_id=%s", service.id, exc=e)
+        messages.error(request, "Instagram OAuth failed. Connect Instagram again.")
         return HttpResponseRedirect(reverse("admin_index"))
 
 @login_required
