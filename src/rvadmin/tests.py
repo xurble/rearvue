@@ -1,8 +1,10 @@
 import datetime
 from unittest.mock import patch
 
+import requests
 from bs4 import BeautifulSoup
 from django.contrib.auth import get_user_model
+from django.contrib.messages import get_messages
 from django.db import connection
 from django.test import TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
@@ -429,6 +431,47 @@ class ModerationViewTests(TestCase):
         self.assertEqual(few, many)
         # One companion query plus its two prefetches.
         self.assertEqual(many - flat, 3)
+
+
+@override_settings(**PAGE_RENDER_SETTINGS)
+class InstagramOAuthFailureTests(TestCase):
+    def test_a_connection_error_shows_no_secret_or_token(self):
+        User = get_user_model()
+        admin = User.objects.create_superuser(username="admin", password="pw")
+        domain = RVDomain.objects.create(name="example.com", owner=admin)
+        service = RVService.objects.create(name="Instagram", type="instagram", domain=domain)
+        self.client.force_login(admin)
+        session = self.client.session
+        session.update({"instagram_service_id": service.id, "instagram_oauth_state": "s1"})
+        session.save()
+        # requests puts the request URL, query string included, in the message
+        error = requests.ConnectionError(
+            "HTTPSConnectionPool: Max retries exceeded with url: "
+            "/access_token?client_secret=SECRET123&access_token=TOKEN456"
+        )
+        with (
+            patch(
+                "rvservices.instagram_oauth.exchange_code_for_short_lived_token",
+                return_value={"access_token": "TOKEN456"},
+            ),
+            patch(
+                "rvservices.instagram_graph_service.exchange_short_lived_for_long_lived",
+                side_effect=error,
+            ),
+            self.assertLogs("rvadmin.views", level="ERROR") as logs,
+        ):
+            response = self.client.get(
+                reverse("instagram_oauth_return"),
+                {"code": "abc", "state": "s1"},
+                HTTP_HOST="example.com",
+            )
+        shown = [str(message) for message in get_messages(response.wsgi_request)]
+        self.assertEqual(len(shown), 1)
+        self.assertIn("Instagram OAuth failed", shown[0])
+        for text in shown + logs.output:
+            self.assertNotIn("SECRET123", text)
+            self.assertNotIn("TOKEN456", text)
+        self.assertIn("error_type=ConnectionError", logs.output[0])
 
 
 @override_settings(**PAGE_RENDER_SETTINGS)
