@@ -490,7 +490,8 @@ def twitter_connect(request, iid):
                 messages.success(
                     request,
                     "Twitter archive processed: "
-                    f"{result['processed_count']} imported, "
+                    f"{result['created_count']} imported, "
+                    f"{result['existing_count']} already present, "
                     f"{result['skipped_count']} skipped, {result['failed_count']} failed.",
                 )
             except MCPServiceError as exc:

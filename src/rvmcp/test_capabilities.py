@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from django.contrib.auth import get_user_model
+from django.contrib.messages import get_messages
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from django.utils import timezone
@@ -421,6 +422,52 @@ class MCPCapabilityTests(TestCase):
                 import_twitter_archive(self.service, self.twitter_archive())
             self.assertEqual(caught.exception.code, "limit_exceeded")
 
+    def test_twitter_reimport_preserves_mirrored_and_pending_items(self):
+        tweet = {
+            "full_text": "original",
+            "created_at": "Wed Oct 10 20:19:24 +0000 2018",
+            "entities": {"media": [{"type": "photo"}]},
+        }
+        records = [{"tweet": dict(tweet, id=key)} for key in ("mirrored", "pending")]
+        import_twitter_archive(self.service, json.dumps(records))
+        items = RVItem.objects.filter(service=self.service, item_id__in=["mirrored", "pending"])
+        item = items.get(item_id="mirrored")
+        item.caption = "locally edited"
+        item.edited = True
+        item.mirror_state = 2
+        item.save()
+        media = RVMedia.objects.create(item=item, original_media="photo.jpg")
+        link = RVLink.objects.create(item=item, url="https://example.com/")
+        before = list(items.values())
+
+        for record in records:
+            record["tweet"]["full_text"] = "changed in the new archive"
+            record["tweet"]["created_at"] = "Thu Oct 11 20:19:24 +0000 2018"
+        result = import_twitter_archive(self.service, json.dumps(records))
+
+        self.assertEqual(list(items.values()), before)
+        self.assertTrue(item.rvmedia_set.filter(pk=media.pk, original_media="photo.jpg").exists())
+        self.assertTrue(item.rvlink_set.filter(pk=link.pk, url="https://example.com/").exists())
+        self.assertEqual((result["created_count"], result["existing_count"]), (0, 2))
+
+    def test_twitter_job_distinguishes_new_existing_and_filtered_tweets(self):
+        records = [
+            {"tweet": {"id": key, "full_text": text, "created_at": "Wed Oct 10 20:19:24 +0000 2018"}}
+            for key, text in (("item-1", "existing"), ("new", "new tweet"), ("reply", "@someone hello"))
+        ]
+        archive = base64.b64encode(json.dumps(records).encode()).decode()
+        job = submit_twitter_archive(self.client_record, self.domain.id, self.service.id, archive)
+        self.assertTrue(run_one_job("archive-worker"))
+        job.refresh_from_db()
+
+        self.assertEqual(job.status, MCPJob.Status.SUCCEEDED)
+        self.assertEqual(job.result["processed_count"], 2)
+        self.assertEqual(job.result["created_count"], 1)
+        self.assertEqual(job.result["existing_count"], 1)
+        self.assertEqual(job.result["skipped_count"], 1)
+        new = RVItem.objects.get(service=self.service, item_id="new")
+        self.assertEqual((new.caption, new.mirror_state), ("new tweet", 1))
+
     def test_twitter_archive_reports_invalid_entity_containers_per_record(self):
         archive = json.dumps(
             [
@@ -479,13 +526,9 @@ class MCPCapabilityTests(TestCase):
         self.assertEqual(caught.exception.path, "archive_base64")
 
     @override_settings(ALLOWED_HOSTS=["archive.example"])
-    @patch("rvadmin.views.import_twitter_archive")
+    @patch("rvadmin.views.import_twitter_archive", wraps=import_twitter_archive)
     def test_admin_twitter_upload_uses_shared_importer(self, shared_import):
-        shared_import.return_value = {
-            "processed_count": 1,
-            "skipped_count": 0,
-            "failed_count": 0,
-        }
+        import_twitter_archive(self.service, self.twitter_archive())
         self.client.force_login(self.user)
         archive = SimpleUploadedFile("tweets.js", self.twitter_archive().encode(), content_type="text/javascript")
         response = self.client.post(
@@ -494,6 +537,8 @@ class MCPCapabilityTests(TestCase):
             HTTP_HOST=self.domain.name,
         )
         self.assertEqual(response.status_code, 302)
+        messages = [str(message) for message in get_messages(response.wsgi_request)]
+        self.assertIn("0 imported, 1 already present, 0 skipped, 1 failed", messages[0])
         called_service, called_archive = shared_import.call_args.args
         self.assertEqual(called_service, self.service)
         self.assertTrue(called_archive.startswith(b"window.YTD.tweets.part0"))

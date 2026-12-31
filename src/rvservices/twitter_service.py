@@ -4,6 +4,7 @@ import logging
 import re
 from urllib.parse import urlparse
 
+from django.db import transaction
 from PIL import Image
 
 from rearvue import utils
@@ -13,7 +14,6 @@ from rvservices.results import (
     claim_provider_item,
     complete_media_replacement,
     fail_media_replacement,
-    locked_provider_item,
     log_safe_exception,
     provider_media_pass,
     publish_provider_item,
@@ -60,11 +60,12 @@ def import_archive(service, data):
     return result
 
 
+@transaction.atomic
 def _import_tweet(service, tweet):
     created_at = datetime.datetime.strptime(
         tweet["created_at"], "%a %b %d %H:%M:%S %z %Y"
     )
-    item, _created = RVItem.objects.get_or_create(
+    item, created = RVItem.objects.get_or_create(
         service=service,
         item_id=tweet["id"],
         defaults={
@@ -73,9 +74,8 @@ def _import_tweet(service, tweet):
             "datetime_created": created_at,
         },
     )
-    with locked_provider_item(item) as current:
-        if current is not None:
-            _update_imported_tweet(current, service, tweet, created_at)
+    if created:
+        _update_imported_tweet(item, service, tweet, created_at)
 
 
 def _update_imported_tweet(item, service, tweet, created_at):

@@ -274,6 +274,10 @@ The registry does not accept module names, callables, management commands, SQL, 
 
 `rearvue_v1_submit_twitter_archive` accepts a bounded base64-encoded Twitter `tweets.js` file for a Twitter service in a granted domain. The effective raw archive limit is the smaller of `MCP_MAX_ARCHIVE_BYTES` and the capacity that fits, after base64 expansion and reserved JSON-RPC envelope space, within the effective MCP request body limit; discovery reports that effective limit as `maximum_archive_bytes`. The same `import_twitter_archive` application service is called by the MCP job and the existing admin upload. It validates the JavaScript wrapper, UTF-8, JSON shape, record count, tweet identity, entity containers, and timestamp; uses `(service, tweet id)` idempotency; HTML-escapes generated captions; stores canonical bounded JSON; reports per-record failures without content; and never attempts social login or archive download.
 
+Re-importing a tweet with the same service and tweet ID leaves its data, revision, links and mirror state unchanged.
+The job result splits `processed_count` into `created_count` (new tweets) and `existing_count` (tweets already present).
+`skipped_count` still counts retweets and replies.
+
 The job keeps the submitted archive only while it may still run, including queued retries and recovery of an expired lease. When the job succeeds or fails terminally, the archive is removed from the stored payload; the job's status, progress, failures, and result are kept. To import the archive again, submit it again.
 
 Example submission:

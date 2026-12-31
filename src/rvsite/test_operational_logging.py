@@ -79,6 +79,32 @@ class ServiceFailureLoggingTests(TestCase):
             RVItem.objects.filter(service=service, item_id="new-tweet").exists()
         )
 
+    def test_legacy_twitter_import_preserves_existing_tweet(self):
+        service = self.create_service("twitter")
+        item = self.create_item(service, caption="edited", mirror_state=2)
+        tweet = {
+            "id": item.item_id,
+            "full_text": "archive caption",
+            "created_at": "Sun Aug 30 12:00:00 +0000 2026",
+            "entities": {"user_mentions": [], "urls": []},
+        }
+        revision = item.revision
+        import_archive(service, [{"tweet": tweet}])
+        item.refresh_from_db()
+        self.assertEqual((item.caption, item.mirror_state, item.revision), ("edited", 2, revision))
+
+    def test_failed_legacy_twitter_import_leaves_no_placeholder(self):
+        service = self.create_service("twitter")
+        tweet = {
+            "id": "incomplete",
+            "full_text": "missing entities",
+            "created_at": "Sun Aug 30 12:00:00 +0000 2026",
+        }
+        with self.assertLogs("rvservices.twitter_service", level="ERROR"):
+            result = import_archive(service, [{"tweet": tweet}])
+        self.assertEqual(result, OperationResult(failed=1))
+        self.assertFalse(RVItem.objects.filter(service=service, item_id=tweet["id"]).exists())
+
     def test_database_error_is_recorded_as_failure_not_missing_row(self):
         service = self.create_service("twitter")
         archive = [
