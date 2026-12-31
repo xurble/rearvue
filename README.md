@@ -234,6 +234,10 @@ Live Twitter API updates are not implemented; import is via **X/Twitter archive*
 
 The “Connect” action in the template is a stub (“Broken :(”).
 
+You can upload a newer archive to add missing tweets. RearVue leaves tweets already in this service
+unchanged, including edits, links and mirrored media. Tweets still waiting for media stay in the queue.
+The summary counts newly imported tweets and tweets already present separately.
+
 After import, `update_content` runs mirroring and link discovery for Twitter items when you skip nothing.
 
 ### Facebook (`type = facebook`)

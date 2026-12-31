@@ -102,7 +102,8 @@ def import_twitter_archive(service, source, report=None):
     records = decode_twitter_archive(source)
     report = report or (lambda **_progress: None)
     report(current=0, total=len(records))
-    processed = 0
+    created_count = 0
+    existing_count = 0
     skipped = 0
     failures = []
     for index, wrapper in enumerate(records):
@@ -113,20 +114,15 @@ def import_twitter_archive(service, source, report=None):
             else:
                 tweet_id, values = parsed
                 with transaction.atomic():
-                    item, created = RVItem.objects.get_or_create(
+                    _, created = RVItem.objects.get_or_create(
                         service=service,
                         item_id=tweet_id,
                         defaults=values,
                     )
-                    if not created:
-                        changed = False
-                        for field, value in values.items():
-                            if getattr(item, field) != value:
-                                setattr(item, field, value)
-                                changed = True
-                        if changed:
-                            item.save(update_fields=list(values))
-                processed += 1
+                if created:
+                    created_count += 1
+                else:
+                    existing_count += 1
         except MCPServiceError as exc:
             failures.append({"index": index, "code": exc.code, "message": exc.message})
         except (DataError, IntegrityError):
@@ -134,7 +130,9 @@ def import_twitter_archive(service, source, report=None):
         report(current=index + 1, total=len(records))
     return {
         "submitted_count": len(records),
-        "processed_count": processed,
+        "processed_count": created_count + existing_count,
+        "created_count": created_count,
+        "existing_count": existing_count,
         "skipped_count": skipped,
         "failed_count": len(failures),
         "failures": failures,

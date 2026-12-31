@@ -187,7 +187,7 @@ A superuser can start OAuth for a new or existing Flickr service. New connection
 
 ### ADM-007 — Twitter archive import
 
-For an existing Twitter service, the connect page labels live connection as broken and offers upload of the archive's `tweets.js`. On an `archive` POST, the view removes the expected `window.YTD.tweets.part0 = ` prefix, parses JSON, and imports non-retweet, non-reply tweets. Input shape and prefix are assumed rather than validated with a user-facing error path.
+For an existing Twitter service, the connect page labels live connection as broken and offers upload of the archive's `tweets.js`. An `archive` POST uses the same importer as the MCP job (ING-004). The summary reports new tweets, tweets already present, skipped retweets and replies, and failed records separately.
 
 ### ADM-008 — Item visibility and moderation
 
@@ -221,7 +221,7 @@ RSS enclosure and preview-image fetches do not consistently use the central publ
 
 ### ING-004 — Twitter archive ingestion
 
-Archive import excludes retweets and leading-mention replies, converts mentions and URLs into HTML, embeds quoted tweets, removes media URLs from captions, converts newlines to `<br>`, and stores the original tweet JSON. Items with media remain at state 0 for later mirroring; items without media advance to state 1.
+Archive import excludes retweets and leading-mention replies. It creates only tweets whose ID is new to the service, storing the escaped caption and original tweet JSON. New items with media start at state 0 for later mirroring. New items without media start at state 1. Re-importing leaves existing tweets untouched at every state, preserving local edits, links and revisions.
 
 The mirroring queue processes up to 100 live Twitter items at state 0, downloads photos or the highest-bitrate available video, creates representative thumbnails, and advances to state 1. Link discovery processes up to 100 state-1 items, recreates non-context previews, and advances to state 2 even if processing raises an exception.
 
